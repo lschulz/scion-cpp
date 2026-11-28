@@ -1,4 +1,4 @@
-% scitra-policy.json(5) Version 0.2.1 | Scitra Manual
+% scitra-policy.json(5) Version 0.2.2 | Scitra Manual
 
 ## NAME ##
 
