@@ -81,14 +81,14 @@ static auto retry(
     F f, G retry)
 {
     auto res = f();
-    if (!retry(res)) return res;
     auto wait = delay;
-    for (unsigned int i = 0;;) {
+    for (unsigned int i = 0; i < retries; ++i) {
+        if (!retry(res)) return res;
         std::this_thread::sleep_for(wait);
         res = f();
-        if (++i >= retries || !retry(res)) return res;
         wait *= backoff;
     }
+    return res;
 }
 
 ///////////////
