@@ -1,6 +1,7 @@
 #!/bin/bash
 
 set -e
+set -o pipefail
 
 if [ -z "$SCION_ROOT" ]; then
   echo "SCION_ROOT is not set"
@@ -53,6 +54,12 @@ jq '.control_service["cs1-64514-1"].addr |= sub("\\[(.*)\\]"; "[fc00:10fc:200::1
     .border_routers["br1-64514-1"].internal_addr |= sub("\\[(.*)\\]"; "[fc00:10fc:200::1]")' \
     "$SCION_ROOT/gen/AS64514/topology.json" | sponge "$SCION_ROOT/gen/AS64514/topology.json"
 sed -iE 's/"\[.*\]/"[fc00:10fc:200::1]/' "$SCION_ROOT/gen/AS64514/sd.toml"
+
+# Bypass dispatcher on all destination ports
+for as in $SCION_ROOT/gen/AS*/; do
+    topo=${as}topology.json
+    jq '.dispatched_ports = "1-65535"' $topo | sponge $topo
+done
 
 # Run local SCION network
 (cd "$SCION_ROOT" && ./scion.sh run)

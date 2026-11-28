@@ -1,6 +1,7 @@
 #!/bin/bash
 
 set -e
+set -o pipefail
 
 if [ -z "$SCION_ROOT" ]; then
   echo "SCION_ROOT is not set"
@@ -88,6 +89,12 @@ sed -E "s/command = (.*AS64512.*)/command = su $USER -c '\1' /" "$SCION_ROOT/gen
     | sed -E "s/command = (.*AS64513.*)/command = ip netns exec as0 su $USER -c \'\1'/" \
     | sed -E "s/command = (.*AS64514.*)/command = ip netns exec as1 su $USER -c \'\1'/" \
     | sed -n '/^\[program:dispatcher\]$/q;p' | sponge "$SCION_ROOT/gen/supervisord.conf"
+
+# Bypass dispatcher on all destination ports
+for as in $SCION_ROOT/gen/AS*/; do
+    topo=${as}topology.json
+    jq '.dispatched_ports = "1-65535"' $topo | sponge $topo
+done
 
 # Run local SCION network
 (cd "$SCION_ROOT" && sudo tools/supervisor.sh start all)
