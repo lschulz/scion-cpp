@@ -75,7 +75,8 @@ static void parseInstruction(std::string_view sv, idint::Instr& dst)
 static void parseArgs(int argc, char* argv[], Config &cfg)
 {
     CLI::App app("ID-INT Traceroute Client/Server");
-    std::string local, remote;
+    std::string local, remote, helpSubcommand;
+    bool showFullHelp = false;
     app.require_subcommand(1);
 
     // Server
@@ -179,10 +180,39 @@ static void parseArgs(int argc, char* argv[], Config &cfg)
         parseAgrFunc(sv, cfg.client.agrFuncs[3]);
     }, "Fourth aggregation function");
 
+    auto help = app.add_subcommand("help", "Show full help for subcommand or idint.")
+        ->subcommand_fallthrough(false)
+        ->preparse_callback([&](std::size_t n) {
+            showFullHelp = true;
+        });
+    help->add_option("subcommand", helpSubcommand,
+        "Subcommand to print help for or idint for an overview of available ID-INT instructions");
+
     try {
         app.parse(argc, argv);
     } catch (const CLI::ParseError& e) {
         std::exit(app.exit(e));
+    }
+
+    if (showFullHelp) {
+        if (helpSubcommand == "server") {
+            std::cout << server->help();
+        } else if (helpSubcommand == "client") {
+            std::cout << client->help();
+        } else if (helpSubcommand == "idint") {
+            std::cout << "Aggregation Modes\n-----------------\n";
+            for (auto& [_, name] : IdIntAgrModeTable)
+                std::cout << name << '\n';
+            std::cout << "\nAggregation Functions\n---------------------\n";
+            for (auto& [_, name] : IdIntAgrFuncTable)
+                std::cout << name << '\n';
+            std::cout << "\nTelemetry Instructions\n----------------------\n";
+            for (auto& instr : IdIntInstrTable)
+                std::cout << std::format("0x{:02X} {}\n", std::to_underlying(instr.id), instr.name);
+        } else {
+            std::cout << app.help();
+        }
+        std::exit(0);
     }
 }
 
