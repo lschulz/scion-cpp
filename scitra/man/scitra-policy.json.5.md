@@ -31,20 +31,22 @@ packet or flow matches all clauses defined by the matcher. Every matcher must de
 it applies to the set of possible paths for matching packets or flows. If the list of matchers is
 exhausted before a match is found, the **default** policy is applied.
 
-The smallest possible matcher must contain at least a **policy** attribute, e.g.,
-`{"policy": "policy1"}`. Additionally, a matcher may contain any combination of the following match
+A matcher must at least contain the policy it invokes in the **policy** attribute, e.g., `{"policy":
+"policy1"}`. The named policy must either be defined in **policies** or be the implicitly defined
+**default** policy. Additionally, a matcher may contain any combination of the following match
 clauses.
 
-* `destination` SCION destination address of the packet in the format [ISD-ASN,IP]:Port
-    Elements of the address may be replaced with zero from right to left, i.e. in order port, IP, ASN, ISD, to define wildcards.
+* `destination` SCION destination address of the packet in the format [ISD-ASN,IP]:Port Elements of
+    the address may be replaced with zero from right to left, i.e. in order port, IP, ASN, ISD, to
+    define wildcards.
 
 * `source` Same as destination but for the packet's or flows' source address.
 
-* `protocol` Either `tcp` or `udp`.
+* `protocol` One of `tcp`, `udp`, or `scmp`.
 
-* `traffic_class` 6-bit value of the DSCP field in the IP header.
+* `traffic_class` 6-bit DSCP traffic class as defined in the IP and SCION header.
 
-In order for a matcher to match all of its clauses must match.
+A matcher matches a flow if and only if all of its clauses match.
 
 **Policies**
 
