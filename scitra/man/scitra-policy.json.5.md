@@ -36,9 +36,12 @@ A matcher must at least contain the policy it invokes in the **policy** attribut
 **default** policy. Additionally, a matcher may contain any combination of the following match
 clauses.
 
-* `destination` SCION destination address of the packet in the format [ISD-ASN,IP]:Port Elements of
-    the address may be replaced with zero from right to left, i.e. in order port, IP, ASN, ISD, to
-    define wildcards.
+* `destination` SCION destination address of the packet in the format `[ISD-ASN,IP]:Port`. The
+  ISD, ASN, IP, and port may each be replaced with zero to define a wildcard matching any value.
+  The port may be omitted if it is a wildcard in the format `ISD-ASN,IP` optionally surrounded by
+  square brackets. If both the IP and port are wildcards, they may both be omitted as in `ISD-ASN`.
+  The wildcard IP addresses may be specified as a zero IPv4 or IPv6 address or by "0". Wildcard IPs
+  match any IP address family independently of the format they where specified in.
 
 * `source` Same as destination but for the packet's or flows' source address.
 
@@ -108,6 +111,11 @@ also accept the alternative form ISD-ASN#IF, where IF can match the ingress or e
       "protocol": "udp",
       "traffic_class": 1,
       "policy": "p1"
+    },
+    {
+      "destination": "[0-0,0]:53"
+      "protocol": "udp",
+      "policy": "p1",
     },
     {
       "destination": "[1-ff00:0:1,10.0.0.1]:22",

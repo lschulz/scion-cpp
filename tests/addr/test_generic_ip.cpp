@@ -236,6 +236,10 @@ TEST(GenericIP, Parse)
         IPAddress::MakeIPv6(0x0ul, 0x0ul));
     EXPECT_EQ(unwrap(IPAddress::Parse("0:0:0:0:0:0:0::")),
         IPAddress::MakeIPv6(0x0ul, 0x0ul));
+    EXPECT_TRUE(hasFailed(IPAddress::Parse(":::")));
+    EXPECT_TRUE(hasFailed(IPAddress::Parse(":::0")));
+    EXPECT_TRUE(hasFailed(IPAddress::Parse("0:::")));
+    EXPECT_TRUE(hasFailed(IPAddress::Parse("::0::")));
     EXPECT_TRUE(hasFailed(IPAddress::Parse("::0::0")));
     EXPECT_TRUE(hasFailed(IPAddress::Parse("0::0::")));
     EXPECT_TRUE(hasFailed(IPAddress::Parse(":0:0:0:0:0:0:0")));

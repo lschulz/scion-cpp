@@ -33,12 +33,6 @@
 namespace scion {
 namespace path_policy {
 
-class ParserError : public std::runtime_error
-{
-public:
-    using std::runtime_error::runtime_error;
-};
-
 static boost::json::string_view ltrim(boost::json::string_view sv)
 {
     auto i = std::find_if_not(sv.begin(), sv.end(), [] (char c) {
@@ -58,6 +52,14 @@ static boost::json::string_view rtrim(boost::json::string_view sv)
 ////////////////////
 // TrafficMatcher //
 ////////////////////
+
+TrafficMatcher::TrafficMatcher(
+    std::string_view src, std::string_view dst, hdr::ScionProto proto, std::uint8_t tc)
+    : m_src(parseAddressMatcher(src))
+    , m_dst(parseAddressMatcher(dst))
+    , m_proto(proto)
+    , m_trafficClass(tc)
+{}
 
 TrafficMatcher::TrafficMatcher(const boost::json::object& obj)
 {
@@ -90,43 +92,44 @@ TrafficMatcher::TrafficMatcher(const boost::json::object& obj)
     }
 }
 
-ScIPEndpoint TrafficMatcher::parseAddressMatcher(const boost::json::string& str)
+ScIPEndpoint TrafficMatcher::parseAddressMatcher(std::string_view str)
 {
-    if (str.find(',') == str.npos) {
-        // no IP part, parse as ISD-ASN
-        if (auto isdAsn = IsdAsn::Parse(str); isError(isdAsn))
-            throw ParserError(std::format("Invalid address matcher: '{}'", str.c_str()));
-        else
-            return ScIPEndpoint(*isdAsn, generic::IPEndpoint());
-    } else {
-        if (auto ep = ScIPEndpoint::Parse(str); isError(ep))
-            throw ParserError(std::format("Invalid address matcher: '{}'", str.c_str()));
-        else
-            return std::move(*ep);
-    }
+    if (str.empty()) return ScIPEndpoint();
+    if (str == "0") return ScIPEndpoint();
+
+    auto split = scion::details::splitHostPort(str);
+    if (isError(split)) throw ParserError(std::format("Invalid address matcher: '{}'", str));
+    auto [host, port] = *split;
+
+    auto comma = host.find(',');
+    auto isdAsn = IsdAsn::Parse(host.substr(0, comma));
+    if (isError(isdAsn)) throw ParserError(std::format("Invalid ISD-ASN matcher: '{}'", str));
+    if (comma == str.npos)
+        return ScIPEndpoint(*isdAsn, generic::IPAddress(), port);
+
+    auto ip = host.substr(comma+1);
+    if (ip == "0") return ScIPEndpoint(*isdAsn, generic::IPAddress(), port);
+    if (auto a = generic::IPAddress::Parse(ip, true); isError(a))
+        throw ParserError(std::format("Invalid IP address matcher: '{}'", str));
+    else
+        return ScIPEndpoint(*isdAsn, *a, port);
 }
 
 bool TrafficMatcher::matchEp(ScIPEndpoint matcher, ScIPEndpoint value)
 {
-    auto a = matcher.isdAsn();
-    auto b = value.isdAsn();
-    if (!a.isd().isUnspecified()) {
-        if (a.isd() != b.isd()) return false;
-    } else {
-        return true;
+    auto m = matcher.isdAsn();
+    auto v = value.isdAsn();
+    if (!m.isd().isUnspecified() && (v.isd() != m.isd())) {
+        return false;
     }
-    if (!a.asn().isUnspecified()) {
-        if (a.asn() != b.asn()) return false;
-    } else {
-        return true;
+    if (!m.asn().isUnspecified() && (v.asn() != m.asn())) {
+        return false;
     }
-    if (!matcher.host().isUnspecified()) {
-        if (matcher.host() != value.host()) return false;
-    } else {
-        return true;
+    if (!matcher.host().isUnspecified() && (matcher.host() != value.host())) {
+        return false;
     }
-    if (matcher.port()) {
-        if (matcher.port() != value.port()) return false;
+    if (matcher.port() && (matcher.port() != value.port())) {
+        return false;
     }
     return true;
 }
@@ -467,24 +470,40 @@ void Policy::sort(std::span<PathPtr> paths) const
 // PolicySet //
 ///////////////
 
-std::pair<std::error_code, std::string> PolicySet::loadJsonFile(const std::filesystem::path& path)
+std::pair<std::error_code, std::string> PolicySet::loadJsonString(std::string_view sv)
 {
-    m_matchers.clear();
-    m_policies.clear();
-    m_defaultPolicy = Policy();
-
     boost::json::parse_options opt;
     opt.allow_comments = true;
     opt.allow_trailing_commas = true;
-
     try {
-        std::ifstream s(path);
-        if (!s.is_open()) return std::make_pair(ErrorCode::FileNotFound, "file not found");
-        parse(boost::json::parse(s, boost::json::storage_ptr(), opt));
+        load(boost::json::parse(sv, boost::json::storage_ptr(), opt));
     } catch (const std::exception& e) {
         return std::make_pair(ErrorCode::SyntaxError, e.what());
     }
     return std::make_pair(ErrorCode::Ok, "");
+}
+
+std::pair<std::error_code, std::string> PolicySet::loadJsonFile(const std::filesystem::path& path)
+{
+    boost::json::parse_options opt;
+    opt.allow_comments = true;
+    opt.allow_trailing_commas = true;
+    std::ifstream s(path);
+    if (!s.is_open()) return std::make_pair(ErrorCode::FileNotFound, "file not found");
+    try {
+        load(boost::json::parse(s, boost::json::storage_ptr(), opt));
+    } catch (const std::exception& e) {
+        return std::make_pair(ErrorCode::SyntaxError, e.what());
+    }
+    return std::make_pair(ErrorCode::Ok, "");
+}
+
+void PolicySet::load(const boost::json::value& json)
+{
+    m_matchers.clear();
+    m_policies.clear();
+    m_defaultPolicy = Policy();
+    parse(json);
 }
 
 void PolicySet::parse(const boost::json::value& data)
@@ -536,6 +555,8 @@ void PolicySet::parse(const boost::json::value& data)
                     std::forward_as_tuple(nextPolicy));
             }
         }
+    } else {
+        throw ParserError("'policies' key is missing");
     }
 
     if (auto matchers = data.as_object().if_contains("matchers"); matchers) {
@@ -555,6 +576,8 @@ void PolicySet::parse(const boost::json::value& data)
             }
             m_matchers.emplace_back(std::make_pair(TrafficMatcher(obj), policy));
         }
+    } else {
+        throw ParserError("'matchers' key is missing");
     }
 }
 

@@ -34,6 +34,12 @@
 namespace scion {
 namespace path_policy {
 
+class ParserError : public std::runtime_error
+{
+public:
+    using std::runtime_error::runtime_error;
+};
+
 /// \brief Matches packet 5-tuples plus traffic class. Zero fields match any
 /// value. Elements of ScIPEndpoint may be replaced with zero from right to
 /// left, i.e. in order port, IP, ASN, ISD.
@@ -51,6 +57,11 @@ public:
         : m_src(src), m_dst(dst), m_proto(proto), m_trafficClass(tc)
     {}
 
+    /// \brief Constructs a traffic matcher by parsing the src and dst match
+    /// expressions.
+    TrafficMatcher(
+        std::string_view src, std::string_view dst, hdr::ScionProto proto, std::uint8_t tc);
+
     bool match(ScIPEndpoint src, ScIPEndpoint dst, hdr::ScionProto proto, std::uint8_t tc) const
     {
         if (!matchEp(m_src, src)) return false;
@@ -64,7 +75,7 @@ private:
     friend class PolicySet;
 
     TrafficMatcher(const boost::json::object& obj);
-    static ScIPEndpoint parseAddressMatcher(const boost::json::string& str);
+    static ScIPEndpoint parseAddressMatcher(std::string_view str);
     static bool matchEp(ScIPEndpoint matcher, ScIPEndpoint value);
 };
 
@@ -251,6 +262,11 @@ private:
 public:
     PolicySet() = default;
 
+    /// \brief Load policy set from a JSON-formatted string.
+    /// \returns Error code and explanatory error message if the error code
+    /// is not zero.
+    std::pair<std::error_code, std::string> loadJsonString(std::string_view sv);
+
     /// \brief Load policy set from a JSON-formatted file.
     /// \returns Error code and explanatory error message if the error code
     /// is not zero.
@@ -290,13 +306,17 @@ private:
         ScIPEndpoint src, ScIPEndpoint dst, hdr::ScionProto proto, std::uint8_t tc) const
     {
         for (auto& [matcher, policy] : m_matchers) {
-            if (matcher.match(src, dst, proto, tc) && policy < m_policies.size()) {
+            if (!matcher.match(src, dst, proto, tc)) continue;
+            if (policy == POLICY_INDEX_DEFAULT) {
+                return std::pair<const Policy&, std::size_t>(m_defaultPolicy, POLICY_INDEX_NONE);
+            } else if (policy < m_policies.size()) {
                 return m_policies[policy];
             }
         }
         return std::pair<const Policy&, std::size_t>(m_defaultPolicy, POLICY_INDEX_NONE);
     }
 
+    void load(const boost::json::value& json);
     void parse(const boost::json::value& data);
 };
 

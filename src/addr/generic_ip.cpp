@@ -185,13 +185,17 @@ Maybe<IPAddress> IPAddress::Parse(std::string_view text, bool noZone) noexcept
         text = text.substr(0, zoneSep);
     }
 
-    // Allow "::x" and "x::", but not ":x" or "x:"
+    // Allow "::x" and "x::" with exactly two colons
     if (text.front() == ':') {
-        if (text.starts_with("::")) text.remove_prefix(1);
-        else return Error(ErrorCode::SyntaxError);
+        if (text.starts_with("::") && !text.starts_with(":::"))
+            text.remove_prefix(1);
+        else
+            return Error(ErrorCode::SyntaxError);
     } else if (text.back() == ':') {
-        if (text.ends_with("::")) text.remove_suffix(1);
-        else return Error(ErrorCode::SyntaxError);
+        if (text.ends_with("::") && !text.ends_with(":::"))
+            text.remove_suffix(1);
+        else
+            return Error(ErrorCode::SyntaxError);
     }
 
     int i = 0;

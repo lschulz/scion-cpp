@@ -29,6 +29,54 @@
 
 extern std::filesystem::path TEST_BASE_PATH;
 
+TEST(PathPolicy, TrafficMatcherWildcards)
+{
+    using namespace scion;
+    using namespace scion::path_policy;
+
+    auto src = unwrap(ScIPEndpoint::Parse("[1-64512,::1]:52000"));
+    auto dst = unwrap(ScIPEndpoint::Parse("[1-64513,127.0.0.1]:443"));
+
+    auto m = TrafficMatcher("[0-0,::]:0", "0-0", hdr::ScionProto{0}, 0);
+    EXPECT_TRUE(m.match(src, dst, hdr::ScionProto::UDP, 0));
+    m = TrafficMatcher("0-0,0.0.0.0", "0-0,0", hdr::ScionProto{0}, 0);
+    EXPECT_TRUE(m.match(src, dst, hdr::ScionProto::UDP, 0));
+
+    m = TrafficMatcher("1-0", "0-64513", hdr::ScionProto{0}, 0);
+    EXPECT_TRUE(m.match(src, dst, hdr::ScionProto::UDP, 0));
+    EXPECT_FALSE(m.match(dst, src, hdr::ScionProto::UDP, 0));
+
+    m = TrafficMatcher("[0-0,0]:52000", "[0-0,0]:443", hdr::ScionProto{0}, 0);
+    EXPECT_TRUE(m.match(src, dst, hdr::ScionProto::UDP, 0));
+    EXPECT_FALSE(m.match(dst, src, hdr::ScionProto::UDP, 0));
+
+    m = TrafficMatcher("[1-64512,0]", "[0-0,127.0.0.1]:0", hdr::ScionProto{0}, 0);
+    EXPECT_TRUE(m.match(src, dst, hdr::ScionProto::UDP, 0));
+    EXPECT_FALSE(m.match(dst, src, hdr::ScionProto::UDP, 0));
+
+    m = TrafficMatcher("[1-64512,0]", "[1-64513,0]:443", hdr::ScionProto{0}, 0);
+    EXPECT_TRUE(m.match(src, dst, hdr::ScionProto::UDP, 0));
+    EXPECT_FALSE(m.match(
+        unwrap(ScIPEndpoint::Parse("[1-64513,::1]:32000")),
+        unwrap(ScIPEndpoint::Parse("[1-64512,127.0.0.1]:4430")),
+        hdr::ScionProto::UDP, 0));
+}
+
+TEST(PathPolicy, TrafficMatcherInvalid)
+{
+    using namespace scion;
+    using namespace scion::path_policy;
+
+    EXPECT_THROW(
+        TrafficMatcher(",", "0-0", hdr::ScionProto{0}, 0),
+        ParserError);
+    EXPECT_THROW(
+        TrafficMatcher("[1-x,::]:0", "0-0", hdr::ScionProto{0}, 0),
+        ParserError);
+    EXPECT_THROW(
+        TrafficMatcher("[1-1,:::]:0", "0-0", hdr::ScionProto{0}, 0),
+        ParserError);
+}
 
 TEST(PathPolicy, TrafficMatcherMatch)
 {
@@ -235,6 +283,42 @@ TEST(PathPolicy, PolicySet)
     ));
 }
 
+TEST(PathPolicy, MatcherSelectsDefaultPolicy)
+{
+    using namespace scion;
+    using namespace scion::path_policy;
+
+    auto src = unwrap(ScIPEndpoint::Parse("1-64512,127.0.0.1:34000"));
+    auto dst = unwrap(ScIPEndpoint::Parse("[1-ff00:0:1,10.0.0.1]:22"));
+    auto policy = R"({
+        "matchers": [
+            {
+                "traffic_class": 1,
+                "policy": "default",
+            },
+            {
+                "protocol": "udp",
+                "policy": "p1",
+            }
+        ],
+        "policies": {
+            "p1": { "requirements": {"min_mtu": 1280} },
+        }
+    })";
+
+    PolicySet policies;
+    auto [ec, msg] = policies.loadJsonString(policy);
+    ASSERT_FALSE(ec) << msg;
+
+    // fallthrough to default, because no matcher matches
+    auto& def = policies.getPolicy(src, dst, hdr::ScionProto::TCP, 0);
+    // second matcher matches
+    auto& p1 = policies.getPolicy(src, dst, hdr::ScionProto::UDP, 0);
+    EXPECT_NE(&def, &p1);
+    // both match, short-circuit to default
+    EXPECT_EQ(&policies.getPolicy(src, dst, hdr::ScionProto::UDP, 1), &def);
+}
+
 TEST(PathPolicy, EmptyPolicySet)
 {
     namespace pm = scion::path_meta;
@@ -297,4 +381,22 @@ TEST(PathPolicy, EmptyPolicySet)
     );
     ASSERT_EQ(filtered.data(), copy.data());
     EXPECT_THAT(filtered, testing::ElementsAreArray(paths));
+}
+
+TEST(PathPolicy, LoadErrorNoMatchers)
+{
+    using namespace scion::path_policy;
+    auto policy = R"({"policies": {}})";
+    PolicySet policies;
+    auto [ec, msg] = policies.loadJsonString(policy);
+    ASSERT_TRUE(ec) << "policies are mandatory even if empty";
+}
+
+TEST(PathPolicy, LoadErrorNoPolicies)
+{
+    using namespace scion::path_policy;
+    auto policy = R"({"matchers": []})";
+    PolicySet policies;
+    auto [ec, msg] = policies.loadJsonString(policy);
+    ASSERT_TRUE(ec) << "matchers are mandatory even if empty";
 }
