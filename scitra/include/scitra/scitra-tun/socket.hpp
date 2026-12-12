@@ -93,6 +93,11 @@ public:
         , m_underlay(ioCtx)
     {}
 
+    // Sets the receive buffer size of all sockets. Zero or negative values keep
+    // the system default. Must be called at most once before any sockets are
+    // instantiated.
+    static void configureRecvBuffer(int size);
+
     // Configure STUN for all sockets. Must be called at most once before any
     // sockets are instantiated.
     static void configureStun(bool enable, std::uint16_t port, std::uint32_t timeoutSec);

@@ -126,6 +126,13 @@ assign SCION-mapped IPv6 addresses to SCION hosts.
 
 `-T, --threads` _threads_ Number of socket worker threads. Default: 1
 
+`--rcvbuf` _size_ Receive buffer size of the underlay UDP sockets in bytes. Set to zero to use the
+system default (net.core.rmem_default). Default: 4 MiB
+
+`--txqueuelen` _packets_ Transmit queue length of the TUN interface in packets. The TUN interfaces's
+transmit queue buffers packets before they are read by Scitra-TUN. Set to 0 to keep the system
+default (500). Default: 5000
+
 ### Log Options ###
 
 `-l, --log-level` _level_ Log level as string or integer from the possible values trace(0),
@@ -282,7 +289,7 @@ This causes packet with a source address of `fc00:10fc:100::2` to be routed acco
 You should replace `fc00:10fc:100::2` with the the *public address* Scitra-TUN is configured with.
 Now the routing loop is avoided.
 
-We can address issue (1)1 by simply deleting the route for `fc00:10fc:100::/64`, thus sending all
+We can address issue (1) by simply deleting the route for `fc00:10fc:100::/64`, thus sending all
 packets addressed to a SCION-mapped IP through the translator. If you do so, you probably want to
 add the route back to the alternative routing table set up above to ensure directly connected
 destinations are still reachable (via SCION only).

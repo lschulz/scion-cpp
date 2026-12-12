@@ -326,6 +326,14 @@ ScitraTun::ScitraTun(const Arguments& args)
     }
     localAS.mtu = std::min(localAS.mtu, (std::uint32_t)(tunMtu + underlaySize));
 
+    // Configure TUN interface queue length
+    if (args.tunTxQueueLen > 0) {
+        if (auto ec = netlink.setInterfaceTxQueueLen(tunDevice, args.tunTxQueueLen); ec) {
+            throw std::runtime_error(std::format("Can't set transmit queue length of '{}': {}",
+                tunDevice, fmtError(ec)));
+        }
+    }
+
     // Configure TUN IP and Route
     if (auto ec = netlink.setInterfaceState(tunDevice, true); ec) {
         throw std::runtime_error(

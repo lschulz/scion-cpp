@@ -22,10 +22,12 @@
 #include "scion/asio/addresses.hpp"
 
 #include <spdlog/spdlog.h>
+#include <sys/socket.h>
 
 #include <random>
 
 
+static int RECV_BUFFER_SIZE = 0;
 static bool ENABLE_STUN = false;
 static std::uint16_t STUN_PORT = 0;
 static auto NAT_TIMEOUT = std::chrono::seconds(30);
@@ -34,6 +36,31 @@ namespace sockopt {
 using transparent4 = boost::asio::detail::socket_option::boolean<IPPROTO_IP, IP_TRANSPARENT>;
 using transparent6 = boost::asio::detail::socket_option::boolean<IPPROTO_IPV6, IPV6_TRANSPARENT>;
 };
+
+// Sets the receive buffer size and prints a warning if it was limited by
+// net.core.rmem_max.
+static std::error_code setRecvBufferSize(int sockfd, int size)
+{
+    if (setsockopt(sockfd, SOL_SOCKET, SO_RCVBUF, &size, sizeof(size)))
+        return std::error_code(errno, std::system_category());
+
+    // Check if it worked
+    const int expected = 2 * size; // the kernel doubles the requested value
+    int actual = 0;
+    socklen_t len = sizeof(actual);
+    if (getsockopt(sockfd, SOL_SOCKET, SO_RCVBUF, &actual, &len) == 0 && actual < expected) {
+        static std::atomic_flag warned;
+        if (!warned.test_and_set())
+            spdlog::warn("Socket receive buffer limited to {} bytes instead of requested {}."
+                " Consider increasing net.core.rmem_max.", actual, size);
+    }
+    return ScitraError::Ok;
+}
+
+void Socket::configureRecvBuffer(int size)
+{
+    RECV_BUFFER_SIZE = size;
+}
 
 void Socket::configureStun(bool enable, std::uint16_t port, std::uint32_t timeoutSec)
 {
@@ -61,11 +88,10 @@ std::error_code Socket::open(bool transparent)
 
     const auto sockfd = m_underlay.native_handle();
 
-    m_underlay.bind(generic::toUnderlay<asio::ip::udp::endpoint>(m_localEp), ec);
-    if (ec) return ec;
-
-    m_underlay.non_blocking(true, ec);
-    if (ec) return ec;
+    if (RECV_BUFFER_SIZE > 0) {
+        ec = setRecvBufferSize(sockfd, RECV_BUFFER_SIZE);
+        if (ec) return ec;
+    }
 
     // Disable automatic fragmentation of large UDP packets.
     int mtuDisc = IP_PMTUDISC_DO;
@@ -86,6 +112,13 @@ std::error_code Socket::open(bool transparent)
     }
     if (res) return std::error_code(errno, std::system_category());
 #endif
+
+    m_underlay.non_blocking(true, ec);
+    if (ec) return ec;
+
+    m_underlay.bind(generic::toUnderlay<asio::ip::udp::endpoint>(m_localEp), ec);
+    if (ec) return ec;
+
     return ScitraError::Ok;
 }
 
@@ -116,8 +149,8 @@ Socket::recvPacket(PacketBuffer& pkt, asio::ip::udp::endpoint& from)
     }
 
     std::size_t n = 0;
-    boost::system::error_code ec;
     while (true) {
+        boost::system::error_code ec;
         if (m_closed.load()) co_return std::make_error_code(std::errc::operation_canceled);
         n = m_underlay.receive_from(asio::buffer(buffer), from, 0, ec);
         if (!ec) break;
@@ -127,10 +160,9 @@ Socket::recvPacket(PacketBuffer& pkt, asio::ip::udp::endpoint& from)
         std::tie(ec) = co_await m_underlay.async_wait(asio::ip::udp::socket::wait_read,
             boost::asio::as_tuple(boost::asio::use_awaitable));
         if (ec) co_return ec;
-
     }
     DBG_TIME_BEGIN(lastRx);
-    ec = pkt.parsePacket(n, true);
+    auto ec = pkt.parsePacket(n, true);
     if (ec) co_return ec;
 
     if (ENABLE_STUN) {

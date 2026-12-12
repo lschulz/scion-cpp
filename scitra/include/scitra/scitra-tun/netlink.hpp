@@ -63,6 +63,10 @@ public:
     /// \brief Set the MTU of interface `dev`.
     std::error_code setInterfaceMTU(const std::string& dev, std::uint32_t mtu);
 
+    /// \brief Set the transmit queue length of interface `dev`. Equivalent to
+    /// "ip link ser dev <dev> txqueuelen <len>".
+    std::error_code setInterfaceTxQueueLen(const std::string& dev, std::uint32_t len);
+
     /// \brief Add an address to interface `dev`.
     std::error_code addAddress(const IPAddress& addr, PrefixLen prefixlen, const std::string& dev)
     {

@@ -142,6 +142,15 @@ static std::unique_ptr<Arguments> parseCommandLine(int argc, char* argv[])
     sys->add_option("-T,--threads", args->threads,
         "Number of socket worker threads (default 1)")
         ->check(CLI::Range(1, 64));
+    sys->add_option("--rcvbuf", args->recvBufferSize,
+        "Receive buffer size of the underlay UDP sockets in bytes. Set to zero to use the system"
+        " default (net.core.rmem_default). (default 4 MiB)")
+        ->check(CLI::Range(0, 32 * 1024 * 1024));
+    sys->add_option("--txqueuelen", args->tunTxQueueLen,
+        "Transmit queue length of the TUN interface in packets. The TUN interfaces's transmit"
+        " queue buffers packets before they are read by Scitra-TUN. Set to 0 to keep the system"
+        " default (500). (default 5000)")
+        ->check(CLI::Range(0, 1 << 16));
 
     auto log = app.add_option_group("Log");
     log->add_option("-l,--log-level", args->logLevel,
@@ -294,6 +303,7 @@ int main(int argc, char* argv[])
 
     try {
         blockSignals();
+        Socket::configureRecvBuffer(args->recvBufferSize);
         Socket::configureStun(args->stun, args->stunPort, args->stunTimeout);
 
         ScitraTun app(*args);

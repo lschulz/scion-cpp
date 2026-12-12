@@ -201,6 +201,27 @@ std::error_code NetlinkRoute::setInterfaceMTU(const std::string& dev, uint32_t m
     return executeOne(nlh, buf.get(), bufsize, nlh->nlmsg_seq);
 }
 
+std::error_code NetlinkRoute::setInterfaceTxQueueLen(const std::string& dev, std::uint32_t len)
+{
+    if (!nl) return ScitraError::SocketClosed;
+    size_t bufsize = MNL_SOCKET_BUFFER_SIZE;
+    auto buf = std::make_unique<char[]>(bufsize);
+
+    auto nlh = mnl_nlmsg_put_header(buf.get());
+    nlh->nlmsg_type = RTM_SETLINK;
+    nlh->nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK;
+    nlh->nlmsg_seq = seq++;
+
+    auto info = (ifinfomsg*)mnl_nlmsg_put_extra_header(nlh, sizeof(ifinfomsg));
+    info->ifi_change = 0xffffffff; // reserved for future use (see man rtnetlink)
+    if (!mnl_attr_put_strz_check(nlh, bufsize, IFLA_IFNAME, dev.c_str()))
+        return ScitraError::LogicError;
+    if (!mnl_attr_put_u32_check(nlh, bufsize, IFLA_TXQLEN, len))
+        return ScitraError::LogicError;
+
+    return executeOne(nlh, buf.get(), bufsize, nlh->nlmsg_seq);
+}
+
 std::error_code NetlinkRoute::addRoute(
     std::uint8_t table, const IPAddress& dst, PrefixLen prefixlen,
     const std::string& dev, const IPAddress* src)
