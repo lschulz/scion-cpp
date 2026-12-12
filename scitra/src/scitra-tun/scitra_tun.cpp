@@ -979,6 +979,12 @@ std::error_code ScitraTun::translateIPtoScion(TunQueue& tun)
                 // Rewrite underlay IP prefix from mappedIP to to publicIP
                 // (underlay translation implies that we have an IPv6 header)
                 pkt.ipv6.src = translatePrefix(tunSrc.host(), publicIP, publicPrefixLen);
+                if (pkt.sci.dst.isdAsn() == localAS.isdAsn) {
+                    // Use AS-internal addresses directly for intra-AS packets
+                    pkt.sci.src = ScIPAddress(pkt.sci.src.isdAsn(), pkt.ipv6.src);
+                    pkt.ipv6.dst = translatePrefix(pkt.sci.dst.host(), publicIP, publicPrefixLen);
+                    nextHop = generic::IPEndpoint(pkt.ipv6.dst, nextHop.port());
+                }
             }
             if (auto socket = getSocket(IPEndpoint(pkt.ipSrcAddress(), port)); socket) {
                 assert(flow);
@@ -1097,6 +1103,13 @@ asio::awaitable<std::error_code> ScitraTun::translateScionToIP(std::shared_ptr<S
             if (pkt.l4SPort(DISPATCHER_PORT) != src.port()) {
                 spdlog::debug("SCION->IP AS-internal packet source port validation failed");
                 continue;
+            }
+            if (xlatUnderlay) {
+                // Pretend the packet came from a SCION-mapped address instead
+                // of the AS-internal SCION host address.
+                pkt.sci.src = ScIPAddress(
+                    pkt.sci.src.isdAsn(),
+                    translatePrefix(pkt.sci.src.host(), mappedIP, mappedPrefixLen));
             }
         }
 
