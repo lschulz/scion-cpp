@@ -673,16 +673,6 @@ std::shared_ptr<Socket> ScitraTun::getSocket(const IPEndpoint& localEp)
     return nullptr;
 }
 
-void ScitraTun::closeSocket(const IPEndpoint& localEp)
-{
-    std::unique_lock lock(socketMutex);
-    spdlog::debug("Close socket {}", localEp);
-    if (auto i = sockets.find(localEp); i != sockets.end()) {
-        i->second->close();
-        i = sockets.erase(i);
-    }
-}
-
 void ScitraTun::maintainFlowsAndSockets()
 {
     using namespace std::chrono;
@@ -738,7 +728,7 @@ void ScitraTun::maintainFlowsAndSockets()
 
     // Close all sockets that aren't used anymore.
     for (auto i = sockets.begin(); i != sockets.end();) {
-        auto& socket = i->second;
+        auto socket = i->second;
         if (socket->persistent()) {
             ++i;
             continue;
@@ -996,14 +986,17 @@ std::error_code ScitraTun::translateIPtoScion(TunQueue& tun)
                     .updateStateEgress(pkt, recvd)
                     .countEgress(1, (std::uint32_t)pkt.payload().size());
                 auto nh = generic::toUnderlay<asio::ip::udp::endpoint>(nextHop);
-                auto ec = socket->sendPacket(pkt, nh, recvd); // blocking
+                auto ec = socket->sendPacket(pkt, nh, recvd); // non-blocking
                 if (ec) {
-                    if (ec == std::errc::message_size) {
+                    if (ec == ErrorCondition::WouldBlock) {
+                        spdlog::debug(
+                            "IP->SCION Send queue full, packet to next hop '{}' dropped", nh);
+                    } else if (ec == std::errc::message_size) {
                         // MTU to next hop is lower than expected AS-internal MTU. Fall back to
                         // minimum safe MTU. The discovered MTU could be read from the socket's
                         // error queue, but it would be difficult to assign it to the right paths.
                         spdlog::warn("IP->SCION Translated packet too big to send to next hop '{}'."
-                            " Falling back to minimum safe MTU. Consider setting --underlay-mtu",
+                            " Falling back to minimum safe MTU. Consider setting --underlay-mtu"
                             " to a more conservative value.",
                             nh);
                         pmtu->updateMtu(pkt.sci.dst.host(), pkt.path,
@@ -1016,7 +1009,7 @@ std::error_code ScitraTun::translateIPtoScion(TunQueue& tun)
             }
         } else if (verdict == Verdict::Return) {
             spdlog::debug("IP->SCION Return packet to local sender");
-            auto ec = tun.sendPacket(pkt);
+            auto ec = tun.sendPacket(pkt); // non-blocking
             if (ec) spdlog::error("IP->SCION Error sending packet to TUN: {}", fmtError(ec));
         } else if (mpOutOfPaths) {
             resetMptcpSubflow(flow, pkt, tun, recvd);
@@ -1028,7 +1021,7 @@ std::error_code ScitraTun::translateIPtoScion(TunQueue& tun)
     return ScitraError::Cancelled;
 }
 
-// Reply to an MPTCP subflows SYN from localhost by resetting the subflow.
+// Reply to an MPTCP subflow SYN from localhost by resetting the subflow.
 // Reset reason is given as lack of resources.
 std::error_code ScitraTun::resetMptcpSubflow(
     const std::shared_ptr<Flow>& flow, PacketBuffer& pkt,
@@ -1056,7 +1049,7 @@ std::error_code ScitraTun::resetMptcpSubflow(
 
     assert(flow);
     flow->lock().updateStateIngress(pkt, recvd);
-    auto ec = tun.sendPacket(pkt);
+    auto ec = tun.sendPacket(pkt); // non-blocking
     if (ec) spdlog::error("IP->SCION Error sending packet to TUN: {}", fmtError(ec));
     return ec;
 }
@@ -1199,9 +1192,15 @@ asio::awaitable<std::error_code> ScitraTun::translateScionToIP(std::shared_ptr<S
                 pkt.tcp.dport = dport;
             }
             auto queue = flow->getQueue((std::uint32_t)tunQueues.size());
-            auto ec = tunQueues[queue].sendPacket(pkt);
-            if (ec) spdlog::error("SCION->IP Error sending packet to TUN (queue {}): {}",
-                queue, fmtError(ec));
+            auto ec = tunQueues[queue].sendPacket(pkt); // non-blocking
+            if (ec) {
+                if (ec == ErrorCondition::WouldBlock) {
+                    spdlog::debug("SCION->IP TUN queue {} full, packet dropped", queue);
+                } else {
+                    spdlog::error("SCION->IP Error sending packet to TUN (queue {}): {}",
+                        queue, fmtError(ec));
+                }
+            }
         } else {
             spdlog::debug("SCION->IP Packet dropped");
         }
@@ -1242,7 +1241,7 @@ std::error_code ScitraTun::rejectMptcpSubflow(
 
     fl.updateStateEgress(pkt, recvd);
     if (auto socket = getSocket(generic::IPEndpoint(pkt.ipSrcAddress(), pkt.tcp.sport)); socket) {
-        auto ec = socket->sendPacket(pkt, nh, recvd); // blocking
+        auto ec = socket->sendPacket(pkt, nh, recvd); // non-blocking
         if (ec) {
             spdlog::error("IP->SCION Error sending packet to next hop '{}': {}", nh, fmtError(ec));
             return ec;

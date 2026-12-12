@@ -64,6 +64,9 @@ std::error_code Socket::open(bool transparent)
     m_underlay.bind(generic::toUnderlay<asio::ip::udp::endpoint>(m_localEp), ec);
     if (ec) return ec;
 
+    m_underlay.non_blocking(true, ec);
+    if (ec) return ec;
+
     // Disable automatic fragmentation of large UDP packets.
     int mtuDisc = IP_PMTUDISC_DO;
     if (proto.family() == AF_INET) {
@@ -86,6 +89,18 @@ std::error_code Socket::open(bool transparent)
     return ScitraError::Ok;
 }
 
+void Socket::close()
+{
+    if (m_closed.exchange(true)) return;
+    if (!m_underlay.is_open()) return;
+    boost::system::error_code ec; // ignored
+    // Shut the socket down, so threads waiting on asynchronous operations are
+    // woken up immediately. Shutting down an unconnected socket is specific to
+    // Linux and may not work on other systems.
+    m_underlay.shutdown(asio::socket_base::shutdown_both, ec);
+    m_underlay.cancel(ec);
+}
+
 asio::awaitable<std::error_code>
 Socket::recvPacket(PacketBuffer& pkt, asio::ip::udp::endpoint& from)
 {
@@ -94,9 +109,26 @@ Socket::recvPacket(PacketBuffer& pkt, asio::ip::udp::endpoint& from)
     constexpr std::size_t IP_HEADROOM = 4;
     auto buffer = pkt.clearAndGetBuffer(IP_HEADROOM);
 
-    constexpr auto token = boost::asio::as_tuple(boost::asio::use_awaitable);
-    auto [ec, n] = co_await m_underlay.async_receive_from(asio::buffer(buffer), from, token);
-    if (ec) co_return ec;
+    // Limit the maximum number of packets to read without yielding to another socket.
+    if (++m_recvBurst > MAX_RECV_BURST) {
+        m_recvBurst = 0;
+        co_await asio::post(m_underlay.get_executor(), boost::asio::use_awaitable);
+    }
+
+    std::size_t n = 0;
+    boost::system::error_code ec;
+    while (true) {
+        if (m_closed.load()) co_return std::make_error_code(std::errc::operation_canceled);
+        n = m_underlay.receive_from(asio::buffer(buffer), from, 0, ec);
+        if (!ec) break;
+        if (ec == asio::error::interrupted) continue;
+        if (ec != ErrorCondition::WouldBlock) co_return ec;
+        m_recvBurst = 0;
+        std::tie(ec) = co_await m_underlay.async_wait(asio::ip::udp::socket::wait_read,
+            boost::asio::as_tuple(boost::asio::use_awaitable));
+        if (ec) co_return ec;
+
+    }
     DBG_TIME_BEGIN(lastRx);
     ec = pkt.parsePacket(n, true);
     if (ec) co_return ec;
@@ -147,6 +179,7 @@ Socket::recvPacket(PacketBuffer& pkt, asio::ip::udp::endpoint& from)
 std::error_code Socket::sendPacket(PacketBuffer& pkt, const asio::ip::udp::endpoint& nextHop,
     const std::chrono::steady_clock::time_point& t)
 {
+    if (m_closed.load()) return std::make_error_code(std::errc::operation_canceled);
     if (ENABLE_STUN) {
         if (t - m_lastUsed.load() > NAT_TIMEOUT) {
             if (auto ec = requestStunMapping(pkt, nextHop); ec != ScitraError::StunReceived)
@@ -261,8 +294,8 @@ std::error_code Socket::sendHeldPacket()
     if (isError(buffer)) return buffer.error();
     boost::system::error_code ec;
     auto n = m_underlay.send_to(asio::buffer(*buffer), nh, 0, ec);
-    if (n < buffer->size()) return ScitraError::PartialWrite;
     if (ec) return ec;
+    if (n < buffer->size()) return ScitraError::PartialWrite;
     return ScitraError::Ok;
 }
 

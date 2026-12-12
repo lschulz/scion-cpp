@@ -53,11 +53,22 @@ private:
     // Underlay UDP socket for comunicating with SCION routers and hosts.
     asio::ip::udp::socket m_underlay;
 
+    // Set by close(). Stops further send and receive operations until
+    // the socket is destroyed.
+    std::atomic<bool> m_closed = false;
+
     // External IP address and port after NAT.
     std::atomic<std::shared_ptr<generic::IPEndpoint>> m_mapped;
 
     // Last time something was sent from the socket.
     std::atomic<std::chrono::steady_clock::time_point> m_lastUsed;
+
+    // Number of packets received since the the receiveing coroutine last
+    // yielded. May only be accessed in recvPacket().
+    unsigned int m_recvBurst = 0;
+
+    // Maximum number of packets to receive without yielding.
+    static constexpr unsigned int MAX_RECV_BURST = 64;
 
     struct StunState
     {
@@ -94,7 +105,7 @@ public:
     std::chrono::steady_clock::time_point lastUsed() const { return m_lastUsed.load(); }
 
     // Check if the underlay socket is open.
-    bool isOpen() const { return m_underlay.is_open(); }
+    bool isOpen() const { return !m_closed.load() && m_underlay.is_open(); }
 
     // Open the underlay socket and binds it to the socket's local endpoint.
     // If transparent is set, the socket is created with the IP_TRANSPARENT
@@ -102,22 +113,27 @@ public:
     // with the iptables TPROXY target.
     std::error_code open(bool transparent);
 
-    // Close the underlay socket and cancel all asynchronous operations on it.
-    void close()
-    {
-        m_underlay.close();
-    }
+    // Cancels all operations on the socket and makes further operations fail.
+    // Safe to call concurrently with recvPacket() and sendPacket(). May be
+    // called multiple times. Once closed, the only method that will succeed
+    // is the destructor which releases the address the underlay socket is
+    // bound to. In between the call to close() and destroying the socket, the
+    // underlay socket remains open and opening a new socket at the same address
+    // will fail with EADDRINUSE.
+    void close();
 
 #if PERF_DEBUG == 1
     DebugTimestamp lastRx;
 #endif
 
-    // Receive and parse a packet.
+    // Receive and parse a packet. May not be called concurrently from multiple
+    // threads.
     asio::awaitable<std::error_code>
     recvPacket(PacketBuffer& pkt, asio::ip::udp::endpoint& from);
 
     // Send a packet to `nextHop`. Will send a STUN binding request if STUN is
     // enabled and no binding is known or if the binding might be outdated.
+    // Returns EAGAIN/EWOULDBLOCK on a full send queue without blocking.
     std::error_code sendPacket(PacketBuffer& pkt, const asio::ip::udp::endpoint& nextHop,
         const std::chrono::steady_clock::time_point& t);
 

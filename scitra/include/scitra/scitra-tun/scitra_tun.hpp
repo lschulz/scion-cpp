@@ -265,7 +265,6 @@ public:
 private:
     Maybe<std::shared_ptr<Socket>> openSocket(const generic::IPEndpoint& localEp, bool persistent);
     std::shared_ptr<Socket> getSocket(const generic::IPEndpoint& localEp);
-    void closeSocket(const generic::IPEndpoint& localEp);
     void maintainFlowsAndSockets();
 
     asio::awaitable<void> signalHandler();
