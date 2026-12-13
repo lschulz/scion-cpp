@@ -1,4 +1,4 @@
-#!/bin/env python
+#!/bin/env python3
 # Copyright (c) 2024-2026 Lars-Christian Schulz
 #
 # Permission is hereby granted, free of charge, to any person obtaining a copy

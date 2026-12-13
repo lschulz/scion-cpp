@@ -25,6 +25,9 @@
 #include "scion/path/path.hpp"
 #include "scitra/packet.hpp"
 #include "scitra/scitra-tun/error_codes.hpp"
+#include "scitra/translator.hpp"
+
+#include <spdlog/spdlog.h>
 
 #include <atomic>
 #include <cstdint>
@@ -242,20 +245,23 @@ public:
     static std::shared_ptr<Flow> Create(
         const scion::generic::IPEndpoint& boundTo, FlowType type)
     {
-        return std::make_shared<Flow>(boundTo, type, randomQueueId(), false);
+        return std::make_shared<Flow>(boundTo, type, nextQueueId(), false);
     }
 
     static std::shared_ptr<Flow> CreateSubflow(
         const scion::generic::IPEndpoint& boundTo, FlowType type, std::uint32_t token)
     {
-        auto flow = std::make_shared<Flow>(boundTo, type, randomQueueId(), true);
+        auto flow = std::make_shared<Flow>(boundTo, type, nextQueueId(), true);
         flow->mptcpToken = token;
         return flow;
     }
 
     FlowType getType() const { return type; }
 
-    std::uint32_t getQueue(std::uint32_t queues) const
+    /// \internal \brief Returns the queue index for sending packets. This is
+    /// not synced with the queue that the flow is received on which depends
+    /// on hashing the flow in the kernel.
+    std::uint32_t getSendQueue(std::uint32_t queues) const
     {
         return queue % queues;
     }
@@ -361,11 +367,10 @@ public:
     FlowProxy lock();
 
 private:
-    static std::uint32_t randomQueueId()
+    static std::uint32_t nextQueueId()
     {
-        static std::mt19937 rng(std::random_device{}());
-        std::uniform_int_distribution<std::uint32_t> dist;
-        return dist(rng);
+        static std::atomic<std::uint32_t> counter = 0;
+        return counter.fetch_add(1);
     }
 
     std::shared_ptr<Flow> findSubflowByAddr(const scion::generic::IPEndpoint& addr)

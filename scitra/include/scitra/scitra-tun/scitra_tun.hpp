@@ -36,7 +36,6 @@
 
 #include <boost/asio.hpp>
 #include <boost/container/flat_map.hpp>
-#include <linux/if_ether.h>
 
 #include <atomic>
 #include <chrono>
@@ -96,19 +95,18 @@ inline FlowInfo::FlagSet operator|(FlowInfo::Flags lhs, FlowInfo::Flags rhs)
 class ScitraTun
 {
 private:
-    // ASIO IO context for asynchronous file and socket operations. Is run an
-    // all threads in `threads`. Decided against using boost::asio::thread_pool
-    // as IO context, since I want to delay starting the threads until
-    // initialization of the TUN queues and static sockets is completed.
-    boost::asio::io_context ioCtx;
-    // Worker threads that run IO completion handlers.
+    // ASIO IO context for timers and signal handers.
+    asio::io_context ioCtx;
+    // All threads started directly by Scitra-TUN.
     std::vector<std::thread> threads;
+    // Socket worker thread contexts.
+    std::vector<std::unique_ptr<SocketWorker>> workers;
     // Atomic flag that indicates when the application is in the teardown phase.
     std::atomic<bool> shouldExit = true;
     // Custom signal handling is implemented through ASIO.
     asio::signal_set signals;
     // Timer that starts bookkeeping tasks in regular intervals.
-    boost::asio::steady_timer eventTimer;
+    asio::steady_timer eventTimer;
 
     // ASIO IO context for gRPC. gRPC has it's own event loop, so a separate
     // context is needed.
@@ -263,6 +261,7 @@ public:
     std::error_code reloadPathPolicy();
 
 private:
+    SocketWorker& scheduleSocket();
     Maybe<std::shared_ptr<Socket>> openSocket(const generic::IPEndpoint& localEp, bool persistent);
     std::shared_ptr<Socket> getSocket(const generic::IPEndpoint& localEp);
     void maintainFlowsAndSockets();

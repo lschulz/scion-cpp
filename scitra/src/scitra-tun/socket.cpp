@@ -132,6 +132,7 @@ void Socket::close()
     // Linux and may not work on other systems.
     m_underlay.shutdown(asio::socket_base::shutdown_both, ec);
     m_underlay.cancel(ec);
+    --m_worker.sockets;
 }
 
 asio::awaitable<std::error_code>

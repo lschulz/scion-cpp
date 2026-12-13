@@ -39,6 +39,11 @@ Increase `net.core.rmem_max`.
 sudo sysctl -w net.core.rmem_max=8388608 # 8 MiB
 ```
 
+Benchmark script:
+```bash
+sudo ./benchmark.py ../../../build/scitra/Release/scitra-tun
+```
+
 Run Scitra-TUN in both namespaces.
 
 Host 0:

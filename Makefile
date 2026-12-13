@@ -59,6 +59,7 @@ test-integration:
 	$(PYTHON) scitra/integration-test/cli/run_cli_tests.py -b "$(BUILD_DIR)"
 	$(PYTHON) scitra/integration-test/normal/run_ipv4_tests.py -b "$(BUILD_DIR)" -s "$(SCION_ROOT)"
 	$(PYTHON) scitra/integration-test/normal/run_ipv6_tests.py -b "$(BUILD_DIR)" -s "$(SCION_ROOT)"
+	$(PYTHON) scitra/integration-test/intra-as/run_tests.py -b "$(BUILD_DIR)" -s "$(SCION_ROOT)"
 	$(PYTHON) scitra/integration-test/multipath/run_tests.py -b "$(BUILD_DIR)" -s "$(SCION_ROOT)"
 	$(PYTHON) scitra/integration-test/gateway/run_tests.py ipv4_prefix1 -b "$(BUILD_DIR)" -s "$(SCION_ROOT)"
 	$(PYTHON) scitra/integration-test/gateway/run_tests.py ipv4_prefix2 -b "$(BUILD_DIR)" -s "$(SCION_ROOT)"

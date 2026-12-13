@@ -505,19 +505,30 @@ stderr or specifying a file name with the `-l/--log-file` option.
 Expected Throughput
 -------------------
 
-Throughput measured with `iperf3 -omit 5 -t 10 -P 8` on Ubuntu 24.04 with default settings
+Throughput between two Scitra-TUN instances running on an AMD Ryzen 9 5900X 12-core processor with
+Ubuntu 24.04.05. The measurements are [intra-AS](scitra/integration-test/intra-as/README.md) on a
+single host. Measured with iperf3 3.16,
 
-Hardware: AMD Ryzen 7 3700X (sender), Intel Core i7-12700K (receiver), ConnectX-7 25 Gbit/s NICs
+| t,q | P | TCP bandwidth | UDP bandwidth |  UDP pkts/sec |
+|-----|---|---------------|---------------|---------------|
+|  1  | 1 |     1.57 Gbps |     1.69 Gbps |   154.95 kpps |
+|  1  | 2 |     1.59 Gbps |     1.61 Gbps |   147.82 kpps |
+|  2  | 1 |     1.56 Gbps |     1.67 Gbps |   153.87 kpps |
+|  2  | 2 |     2.59 Gbps |     2.91 Gbps |   267.24 kpps |
+|  2  | 4 |     2.64 Gbps |     2.91 Gbps |   267.77 kpps |
+|  3  | 1 |     1.54 Gbps |     1.71 Gbps |   157.39 kpps |
+|  3  | 2 |     2.61 Gbps |     1.82 Gbps |   167.59 kpps |
+|  3  | 4 |     3.59 Gbps |     4.00 Gbps |   367.99 kpps |
+|  4  | 1 |     1.56 Gbps |     1.71 Gbps |   157.30 kpps |
+|  4  | 2 |     2.64 Gbps |     2.98 Gbps |   274.27 kpps |
+|  4  | 4 |     3.81 Gbps |     4.21 Gbps |   386.91 kpps |
+|  6  | 1 |     1.58 Gbps |     1.73 Gbps |   159.03 kpps |
+|  6  | 2 |     2.67 Gbps |     2.93 Gbps |   269.12 kpps |
+|  6  | 4 |     3.88 Gbps |     4.14 Gbps |   380.54 kpps |
+|  6  | 8 |     3.56 Gbps |     5.26 Gbps |   483.56 kpps |
 
-| Gbit/s | T = 1 | T = 2 | T = 3 | T = 4 | T = 8 |
-|--------|-------|-------|-------|-------|-------|
-| Q = 1  |  1.49 |       |       |       |       |
-| Q = 2  |  1.45 |  2.59 |       |       |       |
-| Q = 3  |       |       |  2.81 |       |       |
-| Q = 4  |       |  2.91 |       |  2.50 |       |
-| Q = 8  |  2.18 |  3.01 |       |  2.62 |  1.50 |
-
-T = threads in ASIO thread pool (--threads), Q = TUN queues and threads (--queues)
+t,q = socket worker threads (--threads) and TUN queues/threads (--queues)
+P = number of parallel iperf3 client streams (-P)
 
 TODO
 ----

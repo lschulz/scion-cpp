@@ -96,7 +96,7 @@ static auto retry(
 ///////////////
 
 ScitraTun::ScitraTun(const Arguments& args)
-    : ioCtx(args.threads)
+    : ioCtx(1)
     , signals(ioCtx)
     , eventTimer(ioCtx)
     , grpcIoCtx()
@@ -380,12 +380,47 @@ ScitraTun::ScitraTun(const Arguments& args)
 void ScitraTun::run()
 {
     shouldExit = false;
+    threads.reserve(configThreads + configQueues + 2);
 
     // Start signal handler
     asio::co_spawn(ioCtx, signalHandler(), asio::detached);
 
     // Start timer
     asio::co_spawn(ioCtx, tick(), asio::detached);
+
+    // Start service thread for timers and signal handler
+    threads.emplace_back([this] {
+        ioCtx.run();
+    });
+    pthread_setname_np(threads.back().native_handle(), "service");
+
+    // Run gRPC context on its own thread
+    threads.emplace_back([this] {
+        grpcIoCtx.run();
+    });
+    pthread_setname_np(threads.back().native_handle(), "grpcIoCtx");
+
+    // Start socket worker threads (IP->SCION)
+    workers.reserve(configThreads);
+    for (std::uint32_t i = 0; i < configThreads; ++i) {
+        auto& worker = *workers.emplace_back(std::make_unique<SocketWorker>());
+        threads.emplace_back([&worker] {
+            sigset_t sigset;
+            sigfillset(&sigset);
+            if (pthread_sigmask(SIG_UNBLOCK, &sigset, nullptr))
+                throw std::system_error(errno, std::generic_category());
+            worker.ioCtx.run();
+        });
+        pthread_setname_np(threads.back().native_handle(), std::format("worker{}", i).c_str());
+    }
+
+    // Start a thread for every queue of the TUN device (SCION->IP)
+    for (auto [i, queue] : std::ranges::enumerate_view(tunQueues)) {
+        threads.emplace_back([this] (TunQueue& queue) {
+            translateIPtoScion(queue);
+        }, std::ref(queue));
+        pthread_setname_np(threads.back().native_handle(), std::format("tunQ{}", i).c_str());
+    }
 
     // Open dispatcher socket and start a corresponding coroutine
     if (enableScmpDispatch) {
@@ -405,33 +440,6 @@ void ScitraTun::run()
             }
         }
     }
-
-    // Start worker threads after all queues and static sockets are ready
-    threads.reserve(configThreads + configQueues + 1);
-    for (std::uint32_t i = 0; i < configThreads; ++i) {
-        threads.emplace_back([this] {
-            sigset_t sigset;
-            sigfillset(&sigset);
-            if (pthread_sigmask(SIG_UNBLOCK, &sigset, nullptr))
-                throw std::system_error(errno, std::generic_category());
-            ioCtx.run();
-        });
-        pthread_setname_np(threads.back().native_handle(), std::format("worker{}", i).c_str());
-    }
-
-    // Start a thread for every queue of the TUN device
-    for (auto [i, queue] : std::ranges::enumerate_view(tunQueues)) {
-        threads.emplace_back([this] (TunQueue& queue) {
-            translateIPtoScion(queue);
-        }, std::ref(queue));
-        pthread_setname_np(threads.back().native_handle(), std::format("tunQ{}", i).c_str());
-    }
-
-    // Run gRPC context on its own thread
-    threads.emplace_back([this] {
-        grpcIoCtx.run();
-    });
-    pthread_setname_np(threads.back().native_handle(), "grpcIoCtx");
 }
 
 ScitraTun::~ScitraTun()
@@ -443,14 +451,22 @@ ScitraTun::~ScitraTun()
 void ScitraTun::stop()
 {
     service::setServiceStatus(service::Status::StopPending);
+
     shouldExit = true;
     grpcWorkGuard.reset();
     grpcIoCtx.stop();
+
     std::unique_lock lock(socketMutex);
     for (auto& s: sockets)
         s.second->close();
+    for (auto& w : workers) {
+        w->workGuard.reset();
+        w->ioCtx.stop();
+    }
+
     for (auto& queue : tunQueues)
         queue.cancel();
+
     eventTimer.cancel();
     signals.cancel();
 }
@@ -562,6 +578,23 @@ std::error_code ScitraTun::reloadPathPolicy()
     return ec;
 }
 
+// Decides what worker thread is assign to the next socket.
+// Must only be called while socketMutex is locked.
+SocketWorker& ScitraTun::scheduleSocket()
+{
+    assert(!workers.empty());
+    SocketWorker* selected = nullptr;
+    std::uint32_t minLoad = -1;
+    for (auto& w : workers) {
+        auto load = w->sockets;
+        if (load < minLoad) {
+            selected = w.get();
+            minLoad = load;
+        }
+    }
+    return *selected;
+}
+
 Maybe<std::shared_ptr<Socket>> ScitraTun::openSocket(const IPEndpoint& localEp, bool persistent)
 {
     std::unique_lock lock(socketMutex);
@@ -570,13 +603,14 @@ Maybe<std::shared_ptr<Socket>> ScitraTun::openSocket(const IPEndpoint& localEp, 
     if (auto i = sockets.find(localEp); i != sockets.end()) {
         return i->second;
     }
-    auto socket = std::make_shared<Socket>(ioCtx, localEp, persistent);
+    auto& worker = scheduleSocket();
+    auto socket = std::make_shared<Socket>(worker, localEp, persistent);
     if (auto ec = socket->open(mode == Mode::Gateway); ec) {
         return Error(ec);
     }
     auto [_, ok] = sockets.insert(std::make_pair(localEp, socket));
     if (!ok) return Error(ScitraError::LogicError);
-    asio::co_spawn(ioCtx, translateScionToIP(socket), asio::detached);
+    asio::co_spawn(worker.ioCtx, translateScionToIP(socket), asio::detached);
     return socket;
 }
 
@@ -678,7 +712,6 @@ std::shared_ptr<Socket> ScitraTun::getSocket(const IPEndpoint& localEp)
             return nullptr;
         }
     }
-    return nullptr;
 }
 
 void ScitraTun::maintainFlowsAndSockets()
@@ -1212,7 +1245,7 @@ asio::awaitable<std::error_code> ScitraTun::translateScionToIP(std::shared_ptr<S
                 pkt.l4UpdateChecksum(dport, pkt.tcp.dport);
                 pkt.tcp.dport = dport;
             }
-            auto queue = flow->getQueue((std::uint32_t)tunQueues.size());
+            auto queue = flow->getSendQueue((std::uint32_t)tunQueues.size());
             auto ec = tunQueues[queue].sendPacket(pkt); // non-blocking
             if (ec) {
                 if (ec == ErrorCondition::WouldBlock) {

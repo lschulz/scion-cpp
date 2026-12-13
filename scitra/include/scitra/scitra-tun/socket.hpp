@@ -36,6 +36,24 @@ namespace asio = boost::asio;
 using namespace scion;
 using namespace scion::scitra;
 
+// Context of a worker thread that runs translateScionToIP coroutines that
+// receive packets from underlay sockets and send translated packets to one of
+// the TUN interface's queues.
+struct SocketWorker
+{
+    // Every socket worker thread has its own single-threaded ASIO IO
+    // context.
+    asio::io_context ioCtx;
+    // Work guard that prevents the worker thread from exiting while there
+    // are no sockets assigned to it.
+    asio::executor_work_guard<decltype(ioCtx)::executor_type> workGuard;
+    // Number of socket and receiver coroutines currently assigned to the thread
+    // for load balancing. Access to this is guarded under socketMutex.
+    std::uint32_t sockets = 0;
+
+    // Create context and work guard on construction
+    SocketWorker() : ioCtx(1), workGuard(asio::make_work_guard(ioCtx)) {}
+};
 
 // Encapsulates a UDP underlay socket. Contains logic for parsing and emitting
 // packets. If configured, NAT is applied to the SCION address header and L4
@@ -49,6 +67,9 @@ private:
 
     // Whether the socket is persistent or temporary.
     const bool m_persistent;
+
+    // Reference to worker thread that receives on this socket.
+    SocketWorker& m_worker;
 
     // Underlay UDP socket for comunicating with SCION routers and hosts.
     asio::ip::udp::socket m_underlay;
@@ -87,11 +108,14 @@ private:
     } m_stun;
 
 public:
-    Socket(asio::io_context& ioCtx, generic::IPEndpoint localEp, bool persistent)
+    Socket(SocketWorker& worker, generic::IPEndpoint localEp, bool persistent)
         : m_localEp(localEp)
         , m_persistent(persistent)
-        , m_underlay(ioCtx)
-    {}
+        , m_worker(worker)
+        , m_underlay(worker.ioCtx)
+    {
+        ++m_worker.sockets;
+    }
 
     // Sets the receive buffer size of all sockets. Zero or negative values keep
     // the system default. Must be called at most once before any sockets are
