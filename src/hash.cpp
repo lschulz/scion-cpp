@@ -54,10 +54,10 @@ HashConfig initHash()
         cfg.seed = std::random_device{}();
 
     auto cpu = getCpuFeatures();
-    if (cpu.arch == CpuArch::Unknown)
-        cfg.hash128 = &MurmurHash3_x86_128;
-    else
+    if (cpu.arch == CpuArch::x86_64 || cpu.arch == CpuArch::arm64 || cpu.arch == CpuArch::riscv64)
         cfg.hash128 = &MurmurHash3_x64_128;
+    else
+        cfg.hash128 = &MurmurHash3_x86_128;
 
     return cfg;
 }

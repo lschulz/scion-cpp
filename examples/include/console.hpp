@@ -22,10 +22,7 @@
 
 #ifdef _WIN32
 
-#define WIN32_LEAN_AND_MEAN
-#include <Windows.h>
-#undef min
-#undef max
+#include "scion/windows/include.h"
 
 #define CON_CURSES(x)
 #define CON_WIN32(x) x
