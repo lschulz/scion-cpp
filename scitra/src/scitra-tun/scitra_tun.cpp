@@ -34,7 +34,6 @@ using namespace std::chrono_literals;
 using scion::generic::IPAddress;
 using scion::generic::IPEndpoint;
 
-
 // Maximum packet size including headers and headroom.
 static constexpr std::size_t PACKET_BUFFER_SIZE = 9000;
 // Minimum safe MTU for SCION with an IPv4 underlay.
@@ -403,7 +402,7 @@ void ScitraTun::run()
     // Start socket worker threads (IP->SCION)
     workers.reserve(configThreads);
     for (std::uint32_t i = 0; i < configThreads; ++i) {
-        auto& worker = *workers.emplace_back(std::make_unique<SocketWorker>());
+        auto& worker = *workers.emplace_back(std::make_unique<SocketWorker>(PACKET_BUFFER_SIZE));
         threads.emplace_back([&worker] {
             sigset_t sigset;
             sigfillset(&sigset);
@@ -610,7 +609,7 @@ Maybe<std::shared_ptr<Socket>> ScitraTun::openSocket(const IPEndpoint& localEp, 
     }
     auto [_, ok] = sockets.insert(std::make_pair(localEp, socket));
     if (!ok) return Error(ScitraError::LogicError);
-    asio::co_spawn(worker.ioCtx, translateScionToIP(socket), asio::detached);
+    asio::co_spawn(worker.ioCtx, translateScionToIP(worker, socket), asio::detached);
     return socket;
 }
 
@@ -645,9 +644,11 @@ std::shared_ptr<Flow> ScitraTun::getFlowEgress(
     if (!flow) {
         flow = flows[id];
         if (!flow) {
-            spdlog::debug("New {} flow {}", toString(FlowType::Active), id);
-            flow = Flow::Create(localEp, FlowType::Active);
-            flows[id] = flow;
+            bool oneshot = (id.proto == hdr::ScionProto::UDP && id.dst.port() == 53);
+            spdlog::debug("New {} flow {}{}",
+                toString(FlowType::Active), id, oneshot ? " oneshot" : "");
+            flow = Flow::Create(localEp, FlowType::Active, id.proto, oneshot);
+            insertFlow(id, flow);
         }
     }
 
@@ -678,11 +679,26 @@ std::shared_ptr<Flow> ScitraTun::getFlowIngress(
     std::lock_guard lock(flowMutex);
     auto flow = flows[id];
     if (!flow) {
-        spdlog::debug("New {} flow {}", toString(FlowType::Passive), id);
-        flow = Flow::Create(localEp, FlowType::Passive);
-        flows[id] = flow;
+        bool oneshot = (id.proto == hdr::ScionProto::UDP && localEp.port() == 53);
+            spdlog::debug("New {} flow {}{}",
+                toString(FlowType::Passive), id, oneshot ? " oneshot" : "");
+        flow = Flow::Create(localEp, FlowType::Passive, id.proto, oneshot);
+        insertFlow(id, flow);
     }
     return flow;
+}
+
+// Insert a new flow into `flows`. flowMutex must be locked while calling this.
+void ScitraTun::insertFlow(const FlowID& id, const std::shared_ptr<Flow>& flow)
+{
+    flows[id] = flow;
+    if (trackNewFlows) {
+        if (id.proto == hdr::ScionProto::SCMP)
+            newLocalEPs.push_back(
+                IPEndpoint(flow->getPublicAddr(publicIP, publicPrefixLen), DISPATCHER_PORT));
+        else
+            newLocalEPs.push_back(flow->getPublicEp(publicIP, publicPrefixLen));
+    }
 }
 
 // Find an existing flow. Returns nullptr, if the flow is not found.
@@ -708,142 +724,8 @@ std::shared_ptr<Socket> ScitraTun::getSocket(const IPEndpoint& localEp)
         if (auto s = openSocket(localEp, false); s.has_value()) {
             return *s;
         } else {
-            spdlog::error("Can't open socket at {}: {}", localEp, fmtError(s.error()));
+            spdlog::error("Cannot open socket at {}: {}", localEp, fmtError(s.error()));
             return nullptr;
-        }
-    }
-}
-
-void ScitraTun::maintainFlowsAndSockets()
-{
-    using namespace std::chrono;
-    using scion::hdr::ScionProto;
-    static const auto SOCKET_TIMEOUT = seconds(60);
-    static const auto PMTU_TIMEOUT = hours(1);
-
-    auto mySockets = getSocketInodes(32);
-    std::ranges::sort(mySockets);
-    auto udpSockets = getSocketsUdp6(32);
-    auto tcpSockets = getSocketsTcp6(32);
-
-    std::scoped_lock lock{socketMutex, flowMutex};
-    const auto now = std::chrono::steady_clock::now();
-
-    // Clear old PMTU cache entries
-    pmtu->clear(steady_clock::now() - PMTU_TIMEOUT);
-
-    // Advance flow states
-    FlowState state = FlowState::CLOSED;
-    for (auto i = flows.begin(); i != flows.end();) {
-        if (i->second->isMultipath()) {
-            i->second->lock().removeSubflows([&] (Flow& sf) {
-                sf.lock().getState(state).tick(now);
-                if (state == FlowState::CLOSED) {
-                    spdlog::debug("Remove subflowflow {} (bound to {})", i->first, sf.getTunEp());
-                    mpPortRemap.erase(sf.getTunEp());
-                    return true;
-                }
-                return false;
-            });
-        }
-        std::uint32_t token = 0;
-        i->second->lock().getMptcpToken(token).getState(state).tick(now);
-        if (state == FlowState::CLOSED) {
-            spdlog::debug("Remove flow {}", i->first);
-            mpTokenMap.erase(token);
-            i = flows.erase(i);
-        } else {
-            ++i;
-        }
-    }
-
-    // Maintain up-to-date paths
-    for (auto&& [id, flow] : flows) {
-        if (flow->getType() == FlowType::Active) {
-            pathCache->prefetch(id.src.isdAsn(), id.dst.isdAsn(),
-            [this] (SharedPathCache& cache, IsdAsn src, IsdAsn dst) {
-                return beginPathQuery(cache, src, dst);
-            });
-        }
-    }
-
-    // Close all sockets that aren't used anymore.
-    for (auto i = sockets.begin(); i != sockets.end();) {
-        auto socket = i->second;
-        if (socket->persistent()) {
-            ++i;
-            continue;
-        }
-        // Closing underlay sockets based on local sockets only makes sense for
-        // local endpoints. If gateway modes is active, there may be additional
-        // flows from other hosts in the local AS.
-        if (socket->local().host() == publicIP) {
-            // Local endpoints: Sync with sockets on this machine
-            auto localPort = socket->local().port();
-            // Keep socket if there is a TCP socket using the same port.
-            // Ignores listening TCP sockets as server should use persistent
-            // port forwarding.
-            auto tcp = std::ranges::find_if(tcpSockets, [&] (const SocketInfo& s) {
-                if (std::ranges::binary_search(mySockets, s.inode))
-                    return false;
-                if (s.localPort == localPort && s.state != TCP_LISTEN)
-                    return s.localAddr.isUnspecified() || s.localAddr == tunIP
-                        || std::ranges::find(extraIPs, s.localAddr) != extraIPs.end();
-                return false;
-            });
-            if (tcp != tcpSockets.end()) {
-                ++i;
-                continue;
-            }
-            // Keep socket if there is a corresponding UDP socket that is connected
-            // to a SCION-mapped IP address or an unconnected socket that recently
-            // had outgoing traffic.
-            auto udp = std::ranges::find_if(udpSockets, [&] (const SocketInfo& s) {
-                if (std::ranges::binary_search(mySockets, s.inode))
-                    return false;
-                if (s.localPort != localPort)
-                    return false;
-                if (s.remoteAddr.isScion()) {
-                    return s.localAddr.isUnspecified() || s.localAddr == tunIP
-                        || std::ranges::find(extraIPs, s.localAddr) != extraIPs.end();
-                } else if (s.remoteAddr.isUnspecified()) {
-                    return now - socket->lastUsed() < SOCKET_TIMEOUT;
-                }
-                return false;
-            });
-            if (udp != udpSockets.end()) {
-                ++i;
-                continue;
-            }
-        } else {
-            // Proxy sockets: Keep socket if there is a flow that uses it
-            auto& proxyEp = socket->local();
-            auto j = std::ranges::find_if(flows, [&](const auto& fl) {
-                // Special case for SCMP: Underlay socket uses DISPATCHER_PORT
-                if (fl.first.proto == hdr::ScionProto::SCMP && proxyEp.port() == DISPATCHER_PORT)
-                    return fl.second->getPublicAddr(publicIP, publicPrefixLen) == proxyEp.host();
-                return fl.second->getPublicEp(publicIP, publicPrefixLen) == proxyEp;
-            });
-            if (j != flows.end()) {
-                ++i;
-                continue;
-            }
-        }
-        // Remove socket and all flows connected to it
-        spdlog::debug("Close socket {}", socket->local());
-        socket->close();
-        i = sockets.erase(i);
-        auto& socketLocalEp = socket->local();
-        for (auto j = flows.begin(); j != flows.end(); ++j) {
-            if (j->second->getPublicEp(publicIP, publicPrefixLen) == socketLocalEp) {
-                if (j->second->isMultipath()) {
-                    j->second->lock().applyToSubflows([] (Flow& sf) {
-                        sf.lock().close();
-                    }).close();
-                } else {
-                    j->second->lock().close();
-                }
-            }
         }
     }
 }
@@ -885,9 +767,242 @@ asio::awaitable<std::error_code> ScitraTun::tick()
         eventTimer.expires_after(std::chrono::seconds(1));
         auto [ec] = co_await eventTimer.async_wait(token);
         if (ec) co_return ec;
-        maintainFlowsAndSockets();
+        try {
+            maintainFlowsAndSockets();
+        } catch (const std::exception& e) {
+            spdlog::error("Periodic maintenance failed: {}", e.what());
+        } catch (...) {
+            spdlog::error("Periodic maintenance failed");
+        }
     }
     co_return ErrorCode::Ok;
+}
+
+// Periodic flow and socket cleanup.
+void ScitraTun::maintainFlowsAndSockets()
+{
+    using namespace std::chrono;
+    static const auto PMTU_TIMEOUT = hours(1);
+
+    // Clear old PMTU cache entries
+    const auto now = std::chrono::steady_clock::now();
+    pmtu->clear(steady_clock::now() - PMTU_TIMEOUT);
+
+    // Take a snapshot of the flow table to work on and start tracking flows
+    // that arrive in the meantime.
+    std::vector<std::pair<FlowID, std::shared_ptr<Flow>>> snapshot;
+    {
+        std::lock_guard lock(flowMutex);
+        snapshot.assign(flows.begin(), flows.end());
+        trackNewFlows = true;
+    }
+    // Ensure that tracking new flows is stopped when this function returns.
+    struct TrackingGuard {
+        ScitraTun& scitra;
+        ~TrackingGuard() {
+            std::lock_guard lock(scitra.flowMutex);
+            scitra.trackNewFlows = false;
+            scitra.newLocalEPs.clear();
+        }
+    } guard{*this};
+
+    // Run maintainence on flows in the snapshot
+    maintainFlowState(now, snapshot);
+
+    // Maintain up-to-date paths using the snapshot.
+    for (auto&& [id, flow] : snapshot) {
+        if (flow->getType() == FlowType::Active) {
+            pathCache->prefetch(id.src.isdAsn(), id.dst.isdAsn(),
+            [this] (SharedPathCache& cache, IsdAsn src, IsdAsn dst) {
+                return beginPathQuery(cache, src, dst);
+            });
+        }
+    }
+
+    // Build index of all underlay endpoints used by Scitra flows.
+    std::unordered_set<IPEndpoint> flowEPs;
+    flowEPs.reserve(snapshot.size());
+    for (const auto& [id, flow] : snapshot) {
+        if (id.proto == hdr::ScionProto::SCMP)
+            flowEPs.insert( // Special case for SCMP: Underlay socket uses DISPATCHER_PORT
+                IPEndpoint(flow->getPublicAddr(publicIP, publicPrefixLen), DISPATCHER_PORT));
+        else
+            flowEPs.insert(flow->getPublicEp(publicIP, publicPrefixLen));
+    }
+
+    // Determine the set of underlay sockets that are no longer used.
+    auto unused = getUnusedSockets(flowEPs);
+
+    // Close unused sockets.
+    std::unordered_set<IPEndpoint> closedEPs;
+    if (!unused.empty()) {
+        std::scoped_lock lock{socketMutex, flowMutex};
+        trackNewFlows = false;
+        std::ranges::sort(newLocalEPs);
+        for (const auto& [localEp, socket] : unused) {
+            auto i = sockets.find(localEp);
+            if (i == sockets.end() || i->second != socket) continue;
+            if (std::ranges::binary_search(newLocalEPs, localEp)) continue;
+            spdlog::debug("Close socket {}", localEp);
+            closedEPs.insert(localEp);
+            socket->close();
+            sockets.erase(i);
+        }
+    }
+
+    // Close all flows connected to the closed sockets. They will be removed on
+    // the next maintenance cycle.
+    if (!closedEPs.empty()) {
+        for (const auto& [id, flow]: snapshot) {
+            if (!closedEPs.contains(flow->getPublicEp(publicIP, publicPrefixLen)))
+                continue;
+            if (flow->isMultipath()) {
+                flow->lock().applyToSubflows([] (Flow& sf) {
+                    sf.lock().close();
+                }).close();
+            } else {
+                flow->lock().close();
+            }
+        }
+    }
+}
+
+// Advance the state of flows in the snapshot and closed flows from the live
+// flow table.
+void ScitraTun::maintainFlowState(
+    const std::chrono::steady_clock::time_point &now,
+    std::vector<std::pair<FlowID, std::shared_ptr<Flow>>> &snapshot)
+{
+    using ClosedFlow = std::tuple<FlowID, std::shared_ptr<Flow>, std::uint32_t>;
+    std::vector<ClosedFlow> closedFlows;
+    std::vector<std::pair<IPEndpoint, std::uint16_t>> removedSubflows;
+
+    // Advance flow states using the snapshot. Subflows are deleted immediately,
+    // top-level flows are deleted later when flowMutex is locked.
+    FlowState state = FlowState::CLOSED;
+    for (auto& [id, flow] : snapshot) {
+        if (flow->isMultipath()) {
+            const auto port = flow->getLocalPort();
+            flow->lock().removeSubflows([&] (Flow& sf) {
+                sf.lock().getState(state).tick(now);
+                if (state == FlowState::CLOSED) {
+                    spdlog::debug("Remove subflowflow {} (bound to {})", id, sf.getTunEp());
+                    removedSubflows.emplace_back(sf.getTunEp(), port);
+                    return true;
+                }
+                return false;
+            });
+        }
+        std::uint32_t token = 0;
+        flow->lock().getMptcpToken(token).getState(state).tick(now);
+        if (state == FlowState::CLOSED) {
+            closedFlows.emplace_back(id, flow, token);
+        }
+    }
+
+    // Delete closed flows from the live flow table and update the MPTCP tables.
+    std::set<const Flow*> removed; // set of flows to be removed from snapshot
+    if (!closedFlows.empty() || !removedSubflows.empty()) {
+        std::lock_guard lock(flowMutex);
+        for (const auto& [id, fl, token] : closedFlows) {
+            auto i = flows.find(id);
+            if (i == flows.end() || i->second != fl) {
+                removed.insert(fl.get());
+                continue; // already gone
+            }
+            fl->lock().getState(state);
+            if (state != FlowState::CLOSED) continue; // flow had more packets in the meantime
+            spdlog::debug("Remove flow {}", i->first);
+            if (auto j = mpTokenMap.find(token); j != mpTokenMap.end() && j->second == fl)
+                mpTokenMap.erase(j);
+            flows.erase(i);
+            removed.insert(fl.get());
+        }
+        for (const auto& [ep, port] : removedSubflows) {
+            if (auto i = mpPortRemap.find(ep); i != mpPortRemap.end() && i->second == port)
+                mpPortRemap.erase(i);
+        }
+    }
+    // Remove flows from snapshot in one pass
+    if (!removed.empty()) {
+        std::erase_if(snapshot, [&] (const auto& rm) {
+            return removed.contains(rm.second.get());
+        });
+    }
+}
+
+// Returns a list of underlay sockets that are no longer used by any flow or
+// have a corresponding local socket.
+auto ScitraTun::getUnusedSockets(const std::unordered_set<IPEndpoint>& flowEPs)
+    -> std::vector<std::pair<generic::IPEndpoint, std::shared_ptr<Socket>>>
+{
+    // List local sockets so local Scitra endpoints that don't have a
+    // corresponding socket anymore can be closed right away. Listing local
+    // sockets can fail if we are out of file descriptors because we opened too
+    // many sockets.
+    std::vector<Inode> mySockets;
+    std::vector<SocketInfo> udpSockets, tcpSockets;
+    bool haveSockets = false;
+    try {
+        auto mySockets = getSocketInodes(32);
+        std::ranges::sort(mySockets);
+        auto udpSockets = getSocketsUdp6(32);
+        auto tcpSockets = getSocketsTcp6(32);
+        haveSockets = true;
+    } catch (std::exception& e) {
+        spdlog::error("Cannot list local sockets: {}", e.what());
+    }
+
+    // Build index of ports used by other applications on this machine.
+    std::unordered_set<std::uint16_t> localCon;
+    auto isMine = [&] (const SocketInfo& s) {
+        return std::ranges::binary_search(mySockets, s.inode);
+    };
+    auto isBoundToTun = [&] (const SocketInfo& s) {
+        return s.localAddr.isUnspecified() || s.localAddr == tunIP
+            || std::ranges::find(extraIPs, s.localAddr) != extraIPs.end();
+    };
+    for (const auto& s : tcpSockets) {
+        // Keep socket if there is a TCP socket using the same port Ignores
+        // listening TCP sockets as server should use persistent port
+        // forwarding.
+        if (s.state != TCP_LISTEN && !isMine(s) && isBoundToTun(s)) {
+            localCon.insert(s.localPort);
+        }
+    }
+    for (const auto& s : udpSockets) {
+        // Unconnected UDP sockets are not tracked and instead depend on flow
+        // timeouts.
+        if (!isMine(s) && isBoundToTun(s) && s.remoteAddr.isScion()) {
+            localCon.insert(s.localPort);
+        }
+    }
+
+    // Take snapshot of socket table
+    std::vector<std::pair<generic::IPEndpoint, std::shared_ptr<Socket>>> snapshot;
+    {
+        std::shared_lock lock(socketMutex);
+        snapshot.assign(sockets.begin(), sockets.end());
+    }
+
+    // Generate list of unused sockets.
+    std::vector<std::pair<generic::IPEndpoint, std::shared_ptr<Socket>>> unused;
+    for (auto& [localEp, socket] : snapshot) {
+        if (socket->persistent()) {
+            continue;
+        }
+        if (haveSockets && socket->local().host() == publicIP) {
+            // Closing underlay sockets based on local sockets only makes sense
+            // for local endpoints. If gateway modes is active, there may be
+            // additional flows from other hosts in the local AS.
+            const auto port = localEp.port();
+            if (localCon.contains(port)) continue;
+        }
+        // Keep the socket if there is a flow that uses it.
+        if (flowEPs.contains(localEp)) continue;
+        unused.emplace_back(localEp, std::move(socket));
+    }
+    return unused;
 }
 
 std::error_code ScitraTun::translateIPtoScion(TunQueue& tun)
@@ -1053,6 +1168,10 @@ std::error_code ScitraTun::translateIPtoScion(TunQueue& tun)
                             nh, fmtError(ec));
                     }
                 }
+            } else {
+                spdlog::info("IP->SCION Closing orphaned flow for local end point {}",
+                    IPEndpoint(pkt.ipSrcAddress(), port));
+                flow->lock().close();
             }
         } else if (verdict == Verdict::Return) {
             spdlog::debug("IP->SCION Return packet to local sender");
@@ -1101,11 +1220,21 @@ std::error_code ScitraTun::resetMptcpSubflow(
     return ec;
 }
 
-asio::awaitable<std::error_code> ScitraTun::translateScionToIP(std::shared_ptr<Socket> socket)
+asio::awaitable<std::error_code> ScitraTun::translateScionToIP(
+    SocketWorker& worker, std::shared_ptr<Socket> socket)
 {
     using L4Type = PacketBuffer::L4Type;
 
-    PacketBuffer pkt{std::pmr::vector<std::byte>(PACKET_BUFFER_SIZE)};
+    // If translateScionToIP is ever spawned from the socket worker thread, it
+    // would begin execution inline (dispatch semantics) and could collide with
+    // the original coroutine's use of shared thread resources like the packet
+    // receive buffer. Suspending the new coroutine immediately after creation
+    // with asio::post prevents this.
+    co_await asio::post(worker.ioCtx, asio::use_awaitable);
+
+    // pkt is shared with outer sockets and may be invalided while this
+    // coroutine is suspended
+    PacketBuffer& pkt = worker.rxBuffer;
     asio::ip::udp::endpoint from;
 
     while (socket->isOpen()) {
@@ -1181,7 +1310,7 @@ asio::awaitable<std::error_code> ScitraTun::translateScionToIP(std::shared_ptr<S
                             " because we don't have enough addresses");
                         if (pkt.l4Valid == L4Type::TCP) {
                             if (pkt.tcp.flags[hdr::TCP::Flags::SYN]) {
-                                rejectMptcpSubflow(flow, pkt, from, recvd);
+                                rejectMptcpSubflow(*socket, flow, pkt, from, recvd);
                             }
                         }
                         continue;
@@ -1266,7 +1395,9 @@ asio::awaitable<std::error_code> ScitraTun::translateScionToIP(std::shared_ptr<S
 // Reply to an MPTCP subflow SYN from a remote SCION host by resetting the
 // subflow. Assumes that the path has already been reversed.
 std::error_code ScitraTun::rejectMptcpSubflow(
-    const std::shared_ptr<Flow>& flow, PacketBuffer& pkt,
+    Socket& socket,
+    const std::shared_ptr<Flow>& flow,
+    PacketBuffer& pkt,
     const boost::asio::ip::udp::endpoint& nh,
     const std::chrono::steady_clock::time_point& recvd)
 {
@@ -1294,12 +1425,10 @@ std::error_code ScitraTun::rejectMptcpSubflow(
         pkt.sci.checksum(pkt.sci.plen, pkt.sci.nh) + pkt.tcp.checksum());
 
     fl.updateStateEgress(pkt, recvd);
-    if (auto socket = getSocket(generic::IPEndpoint(pkt.ipSrcAddress(), pkt.tcp.sport)); socket) {
-        auto ec = socket->sendPacket(pkt, nh, recvd); // non-blocking
-        if (ec) {
-            spdlog::error("IP->SCION Error sending packet to next hop '{}': {}", nh, fmtError(ec));
-            return ec;
-        }
+    auto ec = socket.sendPacket(pkt, nh, recvd); // non-blocking
+    if (ec) {
+        spdlog::error("IP->SCION Error sending packet to next hop '{}': {}", nh, fmtError(ec));
+        return ec;
     }
     return ErrorCode::Ok;
 }

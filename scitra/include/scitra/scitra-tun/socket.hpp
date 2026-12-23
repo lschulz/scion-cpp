@@ -29,18 +29,24 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <memory_resource>
 #include <memory>
 #include <mutex>
+#include <vector>
 
 namespace asio = boost::asio;
 using namespace scion;
 using namespace scion::scitra;
+
 
 // Context of a worker thread that runs translateScionToIP coroutines that
 // receive packets from underlay sockets and send translated packets to one of
 // the TUN interface's queues.
 struct SocketWorker
 {
+    // Shared receive buffer of all coroutines running on this worker.
+    // Declared before ioCtx so it is destroyed after all coroutines ended.
+    PacketBuffer rxBuffer;
     // Every socket worker thread has its own single-threaded ASIO IO
     // context.
     asio::io_context ioCtx;
@@ -52,7 +58,10 @@ struct SocketWorker
     std::uint32_t sockets = 0;
 
     // Create context and work guard on construction
-    SocketWorker() : ioCtx(1), workGuard(asio::make_work_guard(ioCtx)) {}
+    SocketWorker(std::size_t rxBufferSize)
+        : rxBuffer(std::pmr::vector<std::byte>(rxBufferSize))
+        , ioCtx(1), workGuard(asio::make_work_guard(ioCtx))
+    {}
 };
 
 // Encapsulates a UDP underlay socket. Contains logic for parsing and emitting
@@ -129,9 +138,6 @@ public:
     const generic::IPEndpoint& local() const { return m_localEp; }
 
     bool persistent() const { return m_persistent; }
-
-    // Returns the last time something was sent on the socket.
-    std::chrono::steady_clock::time_point lastUsed() const { return m_lastUsed.load(); }
 
     // Check if the underlay socket is open.
     bool isOpen() const { return !m_closed.load() && m_underlay.is_open(); }

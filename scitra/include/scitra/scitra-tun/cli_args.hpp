@@ -67,6 +67,7 @@ struct Arguments
     int threads = 1;
     int recvBufferSize = 4 * 1024 * 1024;
     std::uint32_t tunTxQueueLen = 5000;
+    std::uint32_t maxFileDesc = 0;
 
     spdlog::level::level_enum logLevel = spdlog::level::warn;
     std::filesystem::path logFile;

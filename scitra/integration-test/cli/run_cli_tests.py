@@ -59,6 +59,13 @@ class TestCLI(unittest.TestCase):
         self.assertNotEqual(res.returncode, 0)
         self.assertIn("The following argument was not expected: 127.0.0.4", res.stderr.decode())
 
+    def test_nofiles_args(self):
+        res = subprocess.run([
+            self.scitra_tun, "-a=127.0.0.1", "--nofiles", "1023"
+        ], capture_output=True)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("--nofiles: Value 1023 not in range", res.stderr.decode())
+
 
 def suite(build_dir):
     suite = unittest.TestSuite()

@@ -18,11 +18,13 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
+#include "scitra/scitra-tun/error_codes.hpp"
 #include "scitra/scitra-tun/sys_net.hpp"
 
 #include "scion/details/bit.hpp"
 
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <string>
 
@@ -30,11 +32,14 @@
 std::vector<Inode> getSocketInodes(std::size_t reserve)
 {
     namespace fs = std::filesystem;
+    std::error_code ec;
     std::vector<Inode> sockets;
     sockets.reserve(reserve);
     for (auto fd : fs::directory_iterator("/proc/self/fd")) {
         Inode inode = 0;
-        if (std::sscanf(fs::read_symlink(fd).c_str(), "socket:[%lu]", &inode))
+        auto target = fs::read_symlink(fd, ec);
+        if (ec) continue; // closed by another thread
+        if (std::sscanf(target.c_str(), "socket:[%lu]", &inode))
             sockets.push_back(inode);
     }
     return sockets;
@@ -49,7 +54,11 @@ static std::vector<SocketInfo> getSockets6(const char* path, std::size_t reserve
     sockets.reserve(reserve);
 
     std::ifstream s(path);
-    if (!s.is_open()) return sockets;
+    if (!s.is_open()) {
+        // probably out of file descriptors
+        throw std::system_error(errno, std::system_category(),
+            std::format("Cannot open '{}'", path));
+    }
 
     std::string line;
     unsigned int localAddr[4];

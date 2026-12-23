@@ -127,11 +127,15 @@ assign SCION-mapped IPv6 addresses to SCION hosts.
 `-T, --threads` _threads_ Number of socket worker threads. Default: 1
 
 `--rcvbuf` _size_ Receive buffer size of the underlay UDP sockets in bytes. Set to zero to use the
-system default (net.core.rmem_default). Default: 4 MiB
+system default (net.core.rmem_default). Default: 4194304 (4 MiB)
 
 `--txqueuelen` _packets_ Transmit queue length of the TUN interface in packets. The TUN interfaces's
 transmit queue buffers packets before they are read by Scitra-TUN. Set to 0 to keep the system
 default (500). Default: 5000
+
+`--nofiles` _limit_ Raises the maximum number of open file descriptors up to the hard limit. As
+every SCION underlay socket requires a file descriptor the default maximum (typically 1024) might be
+reached quickly, especially in Gateway mode. The minimum limit value is 1024.
 
 ### Log Options ###
 

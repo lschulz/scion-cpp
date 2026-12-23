@@ -82,14 +82,13 @@ class ScitraBase:
     def setUp(self):
         self.scitra_inst0 = subprocess.Popen([
             "sudo", "ip", "netns", "exec", "host0",
-            self.scitra_tun, "-a", "10.128.0.2", "-d", "10.128.0.1:30255", "--scmp",
-            "-l", "debug"
-        ], stdout=PIPE, stderr=STDOUT)
+            self.scitra_tun, "-a", "10.128.0.2", "-d", "10.128.0.1:30255", "--scmp"
+        ], stdout=DEVNULL, stderr=DEVNULL)
         self.scitra_inst1 = subprocess.Popen([
             "sudo", "ip", "netns", "exec", "host1",
             self.scitra_tun, "-a", "10.128.1.2", "-d", "10.128.1.1:30255", "--scmp",
-            "-p", "32000", "-l", "debug"
-        ], stdout=PIPE, stderr=STDOUT)
+            "-p", "32000"
+        ], stdout=DEVNULL, stderr=DEVNULL)
         time.sleep(0.2)
         # Prime path cache
         subprocess.run([

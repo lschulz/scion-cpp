@@ -21,6 +21,7 @@
 #pragma once
 
 #include "scion/addr/generic_ip.hpp"
+#include "scion/error_codes.hpp"
 
 #include <cstdint>
 #include <vector>
@@ -42,12 +43,15 @@ struct SocketInfo
 /// \brief Gets the inodes corresponding to sockets that are referenced by the
 /// calling process.
 /// \param reserve How much space to reserve in the returned vector.
+/// \exception Throws on errors from the underlying OS APIs.
 std::vector<Inode> getSocketInodes(std::size_t reserve);
 
 /// \brief Lists all UDP/IPv6 sockets system-wide.
 /// \param reserve How much space to reserve in the returned vector.
+/// \exception Throws on errors from the underlying OS APIs.
 std::vector<SocketInfo> getSocketsUdp6(std::size_t reserve);
 
 /// \brief Lists all TCP/IPv6 sockets system-wide.
 /// \param reserve How much space to reserve in the returned vector.
+/// \exception Throws on errors from the underlying OS APIs.
 std::vector<SocketInfo> getSocketsTcp6(std::size_t reserve);

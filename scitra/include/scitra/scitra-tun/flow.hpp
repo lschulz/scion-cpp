@@ -35,6 +35,8 @@
 #include <random>
 
 
+using Protocol = scion::hdr::ScionProto;
+
 enum class FlowType
 {
     Active,  // Flow was initiated by this host
@@ -43,9 +45,10 @@ enum class FlowType
 
 enum class FlowState
 {
+    INITIAL,     // initial state after construction before any packets have been sent or received
     CLOSED,      // no more packets expected
     CLOSED_WAIT, // waiting for subflows to close
-    // values > CLOSED_WAIT indicate a closed connection
+    // values > CLOSED_WAIT indicate an active connection
     OPEN,        // UDP send/received
     SYN_SENT,    // TCP SCN sent
     SYN_RCVD,    // TCP SYN received
@@ -55,6 +58,17 @@ enum class FlowState
     RST,         // TCP RST send/received
     TIMEOUT,     // flow timeout
 };
+
+// Default flow timeout.
+static constexpr auto FLOW_DEFAULT_TIMEOUT = std::chrono::minutes(2);
+// Timeout for SYNs without a response.
+static constexpr auto FLOW_TCP_SYN_TIMEOUT = std::chrono::seconds(2);
+// Timeout for established TCP connections.
+static constexpr auto FLOW_TCP_ESTAB_TIMEOUT = std::chrono::hours(2);
+// Timeout for UDP flows.
+static constexpr auto FLOW_UDP_TIMEOUT = FLOW_DEFAULT_TIMEOUT;
+// Timeout for short-lived request-response connections, e.g. DNS on port 53.
+static constexpr auto FLOW_ONESHOT_TIMEOUT = std::chrono::seconds(5);
 
 inline const char* protoToString(int proto)
 {
@@ -90,6 +104,8 @@ inline const char* toString(FlowType type)
 inline const char* toString(FlowState state)
 {
     switch (state) {
+    case FlowState::INITIAL:
+        return "INITIAL";
     case FlowState::CLOSED:
         return "CLOSED";
     case FlowState::CLOSED_WAIT:
@@ -128,11 +144,11 @@ struct FlowID
 {
     scion::ScIPEndpoint src;
     scion::ScIPEndpoint dst;
-    scion::hdr::ScionProto proto = scion::hdr::ScionProto::TCP;
+    Protocol proto = Protocol::TCP;
 
     FlowID() = default;
     FlowID(const scion::ScIPAddress& src, const scion::ScIPAddress& dst,
-        std::uint16_t sport, std::uint16_t dport, scion::hdr::ScionProto proto)
+        std::uint16_t sport, std::uint16_t dport, Protocol proto)
         : src(src, sport)
         , dst(dst, dport)
         , proto(mapProto((int)proto))
@@ -151,13 +167,13 @@ struct FlowID
     bool operator==(const FlowID&) const = default;
 
 private:
-    static scion::hdr::ScionProto mapProto(int proto)
+    static Protocol mapProto(int proto)
     {
         // Throw SCMP and ICMPv6 into the same bucket as we freely translate
         // between them.
         if (proto == (int)scion::hdr::IPProto::ICMPv6)
-            return scion::hdr::ScionProto::SCMP;
-        return scion::hdr::ScionProto(proto);
+            return Protocol::SCMP;
+        return Protocol(proto);
     }
 };
 
@@ -210,10 +226,12 @@ class Flow : public std::enable_shared_from_this<Flow>
 private:
     const scion::generic::IPEndpoint boundTun;
     const FlowType type;
+    const Protocol proto;
     const std::uint32_t queue;
+    const bool oneshot;
     std::atomic<bool> multipath = false;
 
-    FlowState state = FlowState::OPEN;
+    FlowState state = FlowState::INITIAL;
     FlowCounters counters = {};
     scion::PathPtr path;
     std::uint8_t tc = 0;
@@ -226,11 +244,10 @@ private:
     friend class FlowProxy;
 
 public:
-    static inline const auto FLOW_TIMEOUT = std::chrono::seconds(120);
-
-    Flow(const scion::generic::IPEndpoint& boundTo, FlowType type,
-        std::uint32_t queue, bool multipath)
-        : boundTun(boundTo), type(type), queue(queue), multipath(multipath)
+    Flow(const scion::generic::IPEndpoint& boundTo, FlowType type, Protocol proto,
+        std::uint32_t queue, bool oneshot, bool multipath)
+        : boundTun(boundTo), type(type), proto(proto), queue(queue)
+        , oneshot(oneshot), multipath(multipath)
         // initialize to now, so flows that don't carry packets (e.g. because
         // no path is available yet) show the correct idle time and don't
         // immediately expire
@@ -241,17 +258,18 @@ public:
     /// \param boundTo Pre-translation IP endpoint fo the flow. Different local
     /// subflows of the same multipath flow must have different IP endpoints.
     /// \param type Flow type. Active or Passive.
-    /// \param multipath Initial state of the multipath flag.
+    /// \param oneshot Whether this flow is expected to be short-lived.
     static std::shared_ptr<Flow> Create(
-        const scion::generic::IPEndpoint& boundTo, FlowType type)
+        const scion::generic::IPEndpoint& boundTo, FlowType type, Protocol proto, bool oneshot)
     {
-        return std::make_shared<Flow>(boundTo, type, nextQueueId(), false);
+        return std::make_shared<Flow>(boundTo, type, proto, nextQueueId(), oneshot, false);
     }
 
     static std::shared_ptr<Flow> CreateSubflow(
         const scion::generic::IPEndpoint& boundTo, FlowType type, std::uint32_t token)
     {
-        auto flow = std::make_shared<Flow>(boundTo, type, nextQueueId(), true);
+        auto flow = std::make_shared<Flow>(
+            boundTo, type, Protocol::TCP, nextQueueId(), false, true);
         flow->mptcpToken = token;
         return flow;
     }
@@ -418,6 +436,22 @@ private:
         : flow(flow), lock(flow.mutex)
     {}
 
+    std::chrono::steady_clock::duration idleTimeout() const
+    {
+        if (flow.oneshot) return FLOW_ONESHOT_TIMEOUT;
+        switch (flow.state) {
+        case FlowState::SYN_SENT:
+        case FlowState::SYN_RCVD:
+            return FLOW_TCP_SYN_TIMEOUT;
+        case FlowState::ESTABLISHED:
+            return FLOW_TCP_ESTAB_TIMEOUT;
+        case FlowState::OPEN:
+            return FLOW_UDP_TIMEOUT;
+        default:
+            return FLOW_DEFAULT_TIMEOUT;
+        }
+    }
+
     friend class Flow;
 
 public:
@@ -430,7 +464,7 @@ public:
     }
 
     // Apply bool f(Flow&) to all subflows, but not this flow itself.
-    // If f returns true, the subflows is removed.
+    // If f returns true, the current subflow is removed.
     template <typename F>
     FlowProxy& removeSubflows(F f)
     {
@@ -545,9 +579,8 @@ public:
                 flow.state = FlowState::CLOSED_WAIT;
             else
                 flow.state = FlowState::CLOSED;
-        } else if (flow.state != FlowState::CLOSED
-                && flow.state != FlowState::ESTABLISHED) {
-            if (now - flow.lastUsed > Flow::FLOW_TIMEOUT)
+        } else if (flow.state != FlowState::CLOSED) {
+            if (now - flow.lastUsed > idleTimeout())
                 flow.state = FlowState::TIMEOUT;
         }
         if (flow.state == FlowState::CLOSED_WAIT && flow.subflows.empty()) {
@@ -592,7 +625,7 @@ public:
                     }
                 }
             }
-        } else {
+        } else if (flow.proto != Protocol::TCP) {
             // UDP or ICMP/SCMP
             flow.state = FlowState::OPEN;
         }
@@ -638,7 +671,7 @@ public:
                     }
                 }
             }
-        } else {
+        } else if (flow.proto != Protocol::TCP) {
             // UDP or ICMP/SCMP
             flow.state = FlowState::OPEN;
         }

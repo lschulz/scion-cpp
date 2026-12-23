@@ -36,6 +36,7 @@ enum class ScitraError : int
     BufferTooSmall,
     ProtocolNotSupported,
     SocketClosed,
+    CannotOpen,
     InterfaceNotFound,
     InvalidPacket,
     NotEnoughPaths,

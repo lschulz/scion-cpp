@@ -40,7 +40,6 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
-#include <cstdlib>
 #include <iostream>
 #include <memory>
 #include <mutex>
@@ -163,14 +162,14 @@ private:
     // Queues of the TUN interface
     std::vector<TunQueue> tunQueues;
 
-    // Mutex that must be held when accessing `sockets`
+    // Mutex that must be locked when accessing `sockets`
     mutable std::shared_mutex socketMutex;
     // UDP sockets for communication with border routers and other SCION hosts.
     // Indexed by local endpoint.
     std::map<generic::IPEndpoint, std::shared_ptr<Socket>> sockets;
 
-    // Mutex that must be held when accessing `flows`, `mpPortRemap`,
-    // and `mpTokenMap`.
+    // Mutex that must be locked while accessing `flows`, `mpTokenMap`,
+    // `mpPortRemap`, `trackNewFlows`, or `newFlows`.
     mutable std::mutex flowMutex;
     // Active flows/connections using the translator. Indexed by flow ID.
     std::unordered_map<FlowID, std::shared_ptr<Flow>> flows;
@@ -178,6 +177,10 @@ private:
     boost::container::flat_map<std::uint32_t, std::shared_ptr<Flow>> mpTokenMap;
     // MPTCP source port remapping table.
     boost::container::flat_map<generic::IPEndpoint, std::uint16_t> mpPortRemap;
+    // While periodic maintenance runs without holding flowMutex, trackNewFlows
+    // is true and newLocalEPs records new flows that arrived in the meantime.
+    bool trackNewFlows = false;
+    std::vector<generic::IPEndpoint> newLocalEPs;
 
     std::filesystem::path policyFile;
     std::atomic<std::shared_ptr<path_policy::PolicySet>> pathPolicy;
@@ -264,23 +267,31 @@ private:
     SocketWorker& scheduleSocket();
     Maybe<std::shared_ptr<Socket>> openSocket(const generic::IPEndpoint& localEp, bool persistent);
     std::shared_ptr<Socket> getSocket(const generic::IPEndpoint& localEp);
-    void maintainFlowsAndSockets();
-
-    asio::awaitable<void> signalHandler();
-    asio::awaitable<std::error_code> tick();
-    std::error_code translateIPtoScion(TunQueue& tun);
-    asio::awaitable<std::error_code> translateScionToIP(std::shared_ptr<Socket> socket);
-
     std::shared_ptr<Flow> getFlowEgress(
         const PacketBuffer& pkt, FlowID& id, const generic::IPEndpoint& localEp);
     std::shared_ptr<Flow> getFlowIngress(const FlowID& id, const generic::IPEndpoint& localEp);
+    void insertFlow(const FlowID& id, const std::shared_ptr<Flow>& flow);
     std::shared_ptr<Flow> findFlow(const FlowID& id);
+
+    asio::awaitable<void> signalHandler();
+    asio::awaitable<std::error_code> tick();
+
+    void maintainFlowsAndSockets();
+    void maintainFlowState(
+        const std::chrono::steady_clock::time_point &now,
+        std::vector<std::pair<FlowID, std::shared_ptr<Flow>>> &snapshot);
+    auto getUnusedSockets(const std::unordered_set<generic::IPEndpoint>& flowEPs)
+        -> std::vector<std::pair<generic::IPEndpoint, std::shared_ptr<Socket>>>;
+
+    std::error_code translateIPtoScion(TunQueue& tun);
+    asio::awaitable<std::error_code> translateScionToIP(
+        SocketWorker& worker, std::shared_ptr<Socket> socket);
 
     std::error_code resetMptcpSubflow(
         const std::shared_ptr<Flow>& flow, PacketBuffer& pkt,
         TunQueue& tun, const std::chrono::steady_clock::time_point& recvd);
     std::error_code rejectMptcpSubflow(
-        const std::shared_ptr<Flow>& flow, PacketBuffer& pkt,
+        Socket& socket, const std::shared_ptr<Flow>& flow, PacketBuffer& pkt,
         const boost::asio::ip::udp::endpoint& nh,
         const std::chrono::steady_clock::time_point& recvd);
 

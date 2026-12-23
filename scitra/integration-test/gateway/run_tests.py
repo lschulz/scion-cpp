@@ -163,6 +163,23 @@ class GatewayTestBase(unittest.TestCase):
             "host2", ["-ul", "fd00::1", "32000"],
             "scitra", ["-u", "fc00:10fc:200::2", "32000"])
 
+    def test_port53_dns(self):
+        """Local DNS client sockets should be closed quickly as DNS is changing
+        the source port with every request."""
+
+        self.netcat_udp_test(
+            "host2", ["-ul", "fd00::1", "53"],
+            "host0", ["-u", "fc00:10fc:200::2", "53"])
+        time.sleep(8)
+
+        # Check whether the proxy sockets have been cleaned up
+        ss = subprocess.run([
+            "sudo", "ip", "netns", "exec", "scitra", "ss", "-uln"
+        ], capture_output=True, check=True)
+        sockets = ss.stdout.decode()
+        self.assertLessEqual(len(sockets.splitlines()) - 1, 1,
+            "Too many sockets remain open:\n" + sockets)
+
     def netcat_udp_test(self, server_ns, server_args, client_ns, client_args):
         """Test connectivity with netcat"""
 
@@ -192,6 +209,40 @@ class GatewayTestBase(unittest.TestCase):
         server.terminate()
         server.wait()
 
+    def test_socket_churn(self):
+        """Test local socket churn by running an nmap TCP connect scan"""
+
+        # Make sure we have a path before running nmap
+        ping = subprocess.run([
+            "sudo", "ip", "netns", "exec", "host0", "ping", "fc00:10fc:200::2",
+            "-c", "2", "-p", "FFFF", "-e", "65535", "-W", "0.2", "-i", "0.1", "-c", "2"],
+            capture_output=True)
+        self.assertEqual(ping.returncode, 0, "No route to destination AS")
+
+        server = subprocess.Popen([
+            "sudo", "ip", "netns", "exec", "host2", "nc", "-l", "fd00::1", "32000",
+        ], stdin=PIPE, stdout=PIPE, stderr=DEVNULL)
+        time.sleep(0.2)
+
+        nmap = subprocess.run([
+            "sudo", "ip", "netns", "exec", "host0",
+            "nmap", "-6n", "-Pn", "-sT", "-T5", "-p32000-32099", "fc00:10fc:200::2"
+        ], capture_output=True)
+        self.assertEqual(nmap.returncode, 0, nmap.stdout.decode() + nmap.stderr.decode())
+        self.assertIn("32000/tcp open", nmap.stdout.decode())
+
+        server.terminate()
+        server.wait()
+        time.sleep(10)
+
+        # Check whether the proxy sockets have been cleaned up
+        ss = subprocess.run([
+            "sudo", "ip", "netns", "exec", "scitra", "ss", "-uln"
+        ], capture_output=True, check=True)
+        sockets = ss.stdout.decode()
+        self.assertLessEqual(len(sockets.splitlines()) - 1, 2,
+            "Too many sockets remain open:\n" + sockets)
+
 
 #################
 # IPv4 Underlay #
@@ -214,13 +265,13 @@ class IPv4Gateway(GatewayTestBase):
         self.scitra_inst0 = subprocess.Popen([
             "sudo", "ip", "netns", "exec", "scitra",
             self.scitra_tun, "-a", "10.128.0.2/16", *self._arg_prefix,
-            "-d", "10.128.0.1:30255", "--mode=gateway", "--scmp", "-l", "debug"
-        ], stdout=PIPE, stderr=STDOUT)
+            "-d", "10.128.0.1:30255", "--mode=gateway", "--scmp",
+        ], stdout=DEVNULL, stderr=DEVNULL)
         self.scitra_inst1 = subprocess.Popen([
             "sudo", "ip", "netns", "exec", "host2",
             self.scitra_tun, "-a", "fc00:10fc:200::2", "-t", "fd00::1",
-            "-d", "[fc00:10fc:200::1]:30255", "-p", "32000", "--scmp", "-l", "debug"
-        ], stdout=PIPE, stderr=STDOUT)
+            "-d", "[fc00:10fc:200::1]:30255", "-p", "53,32000", "--scmp",
+        ], stdout=DEVNULL, stderr=DEVNULL)
         time.sleep(0.2)
         self.assertIsNone(self.scitra_inst0.poll())
         self.assertIsNone(self.scitra_inst1.poll())
@@ -267,6 +318,8 @@ def suite_ipv4(prefix, build_dir):
     suite.addTest(IPv4Gateway(prefix, "test_ping_from_scitra_ipv4", build_dir))
     suite.addTest(IPv4Gateway(prefix, "test_netcat_from_host1", build_dir))
     suite.addTest(IPv4Gateway(prefix, "test_netcat_from_scitra", build_dir))
+    suite.addTest(IPv4Gateway(prefix, "test_port53_dns", build_dir))
+    suite.addTest(IPv4Gateway(prefix, "test_socket_churn", build_dir))
     suite.addTest(IPv4Gateway(prefix, "test_intra_as_echo", build_dir))
     return suite
 
@@ -285,13 +338,13 @@ class IPv6Gateway(GatewayTestBase):
         self.scitra_inst0 = subprocess.Popen([
             "sudo", "ip", "netns", "exec", "scitra",
             self.scitra_tun, "-a", "fc00:10fc:100::2/40", "-t", "fd00:10fc:100::2",
-            "-d", "[fc00:10fc:100::1]:30255", "--mode=gateway", "--scmp", "-l", "debug"
-        ], stdout=PIPE, stderr=STDOUT)
+            "-d", "[fc00:10fc:100::1]:30255", "--mode=gateway", "--scmp",
+        ], stdout=DEVNULL, stderr=DEVNULL)
         self.scitra_inst1 = subprocess.Popen([
             "sudo", "ip", "netns", "exec", "host2",
             self.scitra_tun, "-a", "fc00:10fc:200::2", "-t", "fd00::1",
-            "-d", "[fc00:10fc:200::1]:30255", "-p", "32000", "--scmp", "-l", "debug"
-        ], stdout=PIPE, stderr=STDOUT)
+            "-d", "[fc00:10fc:200::1]:30255", "-p", "53,32000", "--scmp",
+        ], stdout=DEVNULL, stderr=DEVNULL)
         time.sleep(0.2)
         self.assertIsNone(self.scitra_inst0.poll())
         self.assertIsNone(self.scitra_inst1.poll())
@@ -314,6 +367,9 @@ def suite_ipv6(build_dir):
     suite.addTest(IPv6Gateway("test_ping_from_scitra", build_dir))
     suite.addTest(IPv6Gateway("test_netcat_from_host1", build_dir))
     suite.addTest(IPv6Gateway("test_netcat_from_scitra", build_dir))
+    suite.addTest(IPv6Gateway("test_netcat_from_scitra", build_dir))
+    suite.addTest(IPv6Gateway("test_port53_dns", build_dir))
+    suite.addTest(IPv6Gateway("test_socket_churn", build_dir))
     return suite
 
 
@@ -332,14 +388,13 @@ class IPv6PrefixXlatGateway(GatewayTestBase):
         self.scitra_inst0 = subprocess.Popen([
             "sudo", "ip", "netns", "exec", "scitra",
             self.scitra_tun, "-x", "-a", "fd00:deca:100::2/40", "-t", "fd00:10fc:100::2",
-            "-d", "[fd00:deca:100::1]:30255", "--mode=gateway", "--scmp", "-l", "debug"
-        ], stdout=PIPE, stderr=STDOUT)
+            "-d", "[fd00:deca:100::1]:30255", "--mode=gateway", "--scmp"
+        ], stdout=DEVNULL, stderr=DEVNULL)
         self.scitra_inst1 = subprocess.Popen([
             "sudo", "ip", "netns", "exec", "host2",
             self.scitra_tun, "-a", "fc00:10fc:200::2", "-t", "fd00::1",
-            "-d", "[fc00:10fc:200::1]:30255", "--ports=[fc00:10fc:200::2]:32000",
-            "--scmp", "-l", "debug"
-        ], stdout=PIPE, stderr=STDOUT)
+            "-d", "[fc00:10fc:200::1]:30255", "--ports=[fc00:10fc:200::2]:32000", "--scmp"
+        ], stdout=DEVNULL, stderr=DEVNULL)
         time.sleep(0.2)
         self.assertIsNone(self.scitra_inst0.poll())
         self.assertIsNone(self.scitra_inst1.poll())
@@ -366,14 +421,13 @@ class IPv6PrefixXlatNorm(GatewayTestBase):
         self.scitra_inst0 = subprocess.Popen([
             "sudo", "ip", "netns", "exec", "scitra",
             self.scitra_tun, "-x", "-a", "fd00:deca:100::2/64", "-t", "fd00:10fc:100::2",
-            "-d", "[fd00:deca:100::1]:30255", "--scmp", "-l", "debug"
-        ], stdout=PIPE, stderr=STDOUT)
+            "-d", "[fd00:deca:100::1]:30255", "--scmp"
+        ], stdout=DEVNULL, stderr=DEVNULL)
         self.scitra_inst1 = subprocess.Popen([
             "sudo", "ip", "netns", "exec", "host2",
             self.scitra_tun, "-a", "fc00:10fc:200::2", "-t", "fd00::1",
-            "-d", "[fc00:10fc:200::1]:30255", "--ports=[fc00:10fc:200::2]:32000",
-            "--scmp", "-l", "debug"
-        ], stdout=PIPE, stderr=STDOUT)
+            "-d", "[fc00:10fc:200::1]:30255", "--ports=[fc00:10fc:200::2]:32000", "--scmp"
+        ], stdout=DEVNULL, stderr=DEVNULL)
         time.sleep(0.2)
         # Prime path cache
         subprocess.run([

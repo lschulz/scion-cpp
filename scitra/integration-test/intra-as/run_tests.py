@@ -84,15 +84,15 @@ class ScitraBase:
         self.scitra_inst0 = subprocess.Popen([
             "sudo", "ip", "netns", "exec", "host0",
             self.scitra_tun, "-x", "-a", "fd00:10fc::2/64", "-t", "fd00::2",
-            "-d", "[fd00:10fc::1]:30255", "--scmp", "-p", "5201", "-l", "debug",
+            "-d", "[fd00:10fc::1]:30255", "--scmp", "-p", "5201",
             "-T", str(args.get("threads", 1)), "-q", str(args.get("queues", 1))
-        ], stdout=PIPE, stderr=STDOUT)
+        ], stdout=DEVNULL, stderr=DEVNULL)
         self.scitra_inst1 = subprocess.Popen([
             "sudo", "ip", "netns", "exec", "host1",
             self.scitra_tun, "-x", "-a", "fd00:10fc::3/64", "-t", "fd00::3",
-            "-d", "[fd00:10fc::1]:30255", "--scmp", "-p", "5201", "-l", "debug",
+            "-d", "[fd00:10fc::1]:30255", "--scmp", "-p", "5201",
             "-T", str(args.get("threads", 1)), "-q", str(args.get("queues", 1))
-        ], stdout=PIPE, stderr=STDOUT)
+        ], stdout=DEVNULL, stderr=DEVNULL)
         time.sleep(0.5)
 
     def tearDown(self):

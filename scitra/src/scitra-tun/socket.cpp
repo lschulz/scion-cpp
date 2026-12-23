@@ -141,7 +141,6 @@ Socket::recvPacket(PacketBuffer& pkt, asio::ip::udp::endpoint& from)
     // 4 bytes headroom for the following edge case: A SCION header with an empty path and IPv4
     // host addresses is 4 bytes smaller than the IPv6 header created by the translator.
     constexpr std::size_t IP_HEADROOM = 4;
-    auto buffer = pkt.clearAndGetBuffer(IP_HEADROOM);
 
     // Limit the maximum number of packets to read without yielding to another socket.
     if (++m_recvBurst > MAX_RECV_BURST) {
@@ -153,6 +152,7 @@ Socket::recvPacket(PacketBuffer& pkt, asio::ip::udp::endpoint& from)
     while (true) {
         boost::system::error_code ec;
         if (m_closed.load()) co_return std::make_error_code(std::errc::operation_canceled);
+        auto buffer = pkt.clearAndGetBuffer(IP_HEADROOM);
         n = m_underlay.receive_from(asio::buffer(buffer), from, 0, ec);
         if (!ec) break;
         if (ec == asio::error::interrupted) continue;

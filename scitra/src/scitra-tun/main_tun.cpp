@@ -30,7 +30,9 @@
 
 #include <bsd/libutil.h>
 #include <sys/capability.h>
+#include <sys/resource.h>
 
+#include <algorithm>
 #include <iostream>
 #include <memory>
 #include <ranges>
@@ -105,7 +107,7 @@ static std::unique_ptr<Arguments> parseCommandLine(int argc, char* argv[])
         " fails. (default 0)");
     sci->add_option("--sciond-delay", args->sciondDelay,
         "Milliseconds to wait between connection attempts to the SCION daemon. The default of zero"
-        " sets a 200ms delay with exponential backoff. (default 0)");
+        " sets a 200ms delay with exponential backoff. (default: 0)");
 
     auto mtu = app.add_option_group("MTU");
     mtu->add_option("-i,--interface", args->publicInterface,
@@ -137,20 +139,25 @@ static std::unique_ptr<Arguments> parseCommandLine(int argc, char* argv[])
         " Scitra-TUN is running. Attempting to start a second instance of Scitra-TUN with"
         " the same PID file will cause the second instance to exit immediately.");
     sys->add_option("-q,--queues", args->queues,
-        "Number of TUN queues and threads (default 1)")
+        "Number of TUN queues and threads (default: 1)")
         ->check(CLI::Range(1, 64));
     sys->add_option("-T,--threads", args->threads,
-        "Number of socket worker threads (default 1)")
+        "Number of socket worker threads (default: 1)")
         ->check(CLI::Range(1, 64));
     sys->add_option("--rcvbuf", args->recvBufferSize,
         "Receive buffer size of the underlay UDP sockets in bytes. Set to zero to use the system"
-        " default (net.core.rmem_default). (default 4 MiB)")
+        " default (net.core.rmem_default). (default: 4194304 (4 MiB))")
         ->check(CLI::Range(0, 32 * 1024 * 1024));
     sys->add_option("--txqueuelen", args->tunTxQueueLen,
         "Transmit queue length of the TUN interface in packets. The TUN interfaces's transmit"
         " queue buffers packets before they are read by Scitra-TUN. Set to 0 to keep the system"
         " default (500). (default 5000)")
         ->check(CLI::Range(0, 1 << 16));
+    sys->add_option("--nofiles", args->maxFileDesc,
+        "Raises the maximum number of open file descriptors up to the hard limit. As every SCION"
+        " underlay socket requires a file descriptor the default maximum (typically 1024) might be"
+        " reached quickly, especially in Gateway mode. (minimum: 1024).")
+        ->check(CLI::Range(1024, 1 << 30));
 
     auto log = app.add_option_group("Log");
     log->add_option("-l,--log-level", args->logLevel,
@@ -189,7 +196,7 @@ public:
         if (!pfh) {
             if (errno == EEXIST) {
                 throw std::runtime_error(std::format(
-                    "already running with PID {}", other));
+                    "Scitra-TUN is already running with PID {}", other));
             }
             throw std::system_error(std::error_code(errno, std::system_category()));
         }
@@ -206,6 +213,24 @@ static void blockSignals()
     sigdelset(&sigset, SIGWINCH);
     if (pthread_sigmask(SIG_BLOCK, &sigset, nullptr))
         throw std::system_error(errno, std::generic_category());
+}
+
+static void setFileDescLimit(rlim_t limit)
+{
+    rlimit cur = {};
+    if (getrlimit(RLIMIT_NOFILE, &cur))
+        throw std::system_error(errno, std::generic_category(), "Cannot get open file limit");
+
+    if (limit > cur.rlim_max) {
+        limit = cur.rlim_max;
+        spdlog::warn("Open file limit clamped to {} by hard limit", limit);
+    }
+    rlimit req = {
+        .rlim_cur = limit,
+        .rlim_max = std::max(limit, cur.rlim_max),
+    };
+    if (setrlimit(RLIMIT_NOFILE, &req))
+        throw std::system_error(errno, std::generic_category(), "Cannot raise open file limit");
 }
 
 // Drop all effective, permitted and inheritable capabilites except for
@@ -303,6 +328,7 @@ int main(int argc, char* argv[])
 
     try {
         blockSignals();
+        if (args->maxFileDesc) setFileDescLimit(args->maxFileDesc);
         Socket::configureRecvBuffer(args->recvBufferSize);
         Socket::configureStun(args->stun, args->stunPort, args->stunTimeout);
 

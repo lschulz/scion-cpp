@@ -52,6 +52,8 @@ struct ScitraErrorCategory : public std::error_category
                 return "protocol not supported";
             case ScitraError::SocketClosed:
                 return "socket closed";
+            case ScitraError::CannotOpen:
+                return "cannot open file";
             case ScitraError::InterfaceNotFound:
                 return "interface not found";
             case ScitraError::InvalidPacket:
@@ -85,6 +87,8 @@ struct ScitraErrorCategory : public std::error_category
                 return code == (int)ScitraError::InvalidArgument;
             case ErrorCondition::BufferTooSmall:
                 return code == (int)ScitraError::BufferTooSmall;
+            case ErrorCondition::FileNotFound:
+                return code == (int)ScitraError::CannotOpen;
             case ErrorCondition::InvalidPacket:
                 return code == (int)ScitraError::InvalidPacket;
             default:
